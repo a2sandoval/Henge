@@ -62,8 +62,11 @@ typedef struct HvBtTransport {
                             const uint8_t *scan_rsp, uint8_t scan_rsp_len);
     void (*advertise_stop)(void *opaque);
     /* Guest turned LE scanning on/off: report what the host hears with
-       hv_bt_hci_le_report(). */
-    void (*scan_start)(void *opaque);
+       hv_bt_hci_le_report(). filter_duplicates is the guest's Filter
+       Duplicates byte from LE Set Scan Enable: when it is set, the
+       host must report each peer once per scan instead of on every
+       advertisement it hears. */
+    void (*scan_start)(void *opaque, int filter_duplicates);
     void (*scan_stop)(void *opaque);
     /* Guest asked to connect to peer_addr (LE Create Connection). The
        mapping itself is possible -- discovery hands the bridge a real
@@ -103,8 +106,16 @@ typedef struct HvBtHci {
     uint8_t acl[HV_BT_ACL_QUEUE][HV_BT_ACL_MAX];
     uint16_t acl_len[HV_BT_ACL_QUEUE];
     uint32_t acl_head, acl_tail;
-    uint64_t commands, events_sent, acl_out, acl_dropped;
+    uint64_t commands, events_sent, events_dropped, acl_out, acl_dropped;
 } HvBtHci;
+
+/* The counters, for a future debug screen. events_dropped counts
+   events the 64-slot queue could not take (see bt_hci.c); it is
+   reset only by hv_bt_hci_reset. */
+typedef struct {
+    uint64_t commands, events_sent, events_dropped, acl_out, acl_dropped;
+} HvBtHciStats;
+HvBtHciStats hv_bt_hci_stats(HvBtHci *b);
 
 /* bd_addr: the controller's address, from cfg mac_bt0. NULL or all-zero
    falls back to the locally-administered 02:48:56:4d:00:02. */

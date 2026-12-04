@@ -17,13 +17,23 @@ half (native AirDrop) is not a matter of adding one more device.
   - Guest scanning finds nearby BLE devices (they show up in the
     guest's Bluetooth settings / AirDrop discovery list as nearby
     devices -- see the caveat on addresses below). Reports are rate
-    limited to one per device per second, so a busy room cannot flood
-    the controller's 64-slot event queue.
+    limited to one per device per second, and the guest's Filter
+    Duplicates setting is honoured (LE Set Scan Enable's second
+    byte reaches the bridge, which asks iOS for duplicates only
+    when the guest allows them). The event queue also reserves
+    headroom: once it holds 56 of its 64 events, only non-advertising
+    events get in, so a burst of scan reports cannot swallow a
+    Command Complete and stall the guest's HCI command. Dropped
+    events are counted (`hv_bt_hci_stats()`), reset only by HCI Reset.
   - Guest advertising makes the guest discoverable to nearby Apple
     devices -- as its name and service UUIDs, which is all iOS lets
     an app advertise. The guest's manufacturer data does not go out
     (`CBPeripheralManager` drops that key silently), so the bridge
-    does not send it.
+    does not send it. Long names are shortened to fit the 31-byte
+    packet instead of being dropped, and 128-bit service UUIDs are
+    carried (AD `0x07`, or `0x06` when only a prefix fits). Service
+    UUIDs are stored little-endian on the air; the 16-bit UUIDs used
+    to go out byte-reversed (`CBUUID.data` is big-endian).
 - The controller answers the guest's full init sequence: Set Event
   Mask, Host Buffer Size, Set Event Filter, Read Local Extended
   Features, Read/Write LE Host Supported, Set Event Mask Page 2, and
@@ -49,6 +59,11 @@ half (native AirDrop) is not a matter of adding one more device.
 - `HV_NO_BT=1` (in `henge-env.txt`) removes the controller entirely,
   as if it were unplugged, for debugging.
 - The HCI core is tested without a Mac: `make test-bt-hci`.
+- Bring-up diagnostics: with `HV_XHCI_LOG=1`, each unhandled HCI
+  opcode is logged once to stderr, and dropped events are logged
+  (at most once a second) with the running total. `hv_bt_hci_stats()`
+  returns the counters (commands, events sent/dropped, ACL out/dropped)
+  for a future debug screen; there is no UI for them yet.
 
 ## Why a CSR8510, not a Broadcom
 
@@ -183,8 +198,17 @@ this iPhone/iPad's Bluetooth radio
   states), and ACL out (payload dropped in Phase 1, but Number of
   Completed Packets is still queued so the guest's ACL queue cannot
   stall). Unknown commands answer Unknown HCI Command, the correct
-  HCI reply. Event masks reset to their spec defaults (classic
-  all-on, LE `0x1f`).
+  HCI reply, and are logged once each under `HV_XHCI_LOG`. Event
+  masks reset to their spec defaults (classic all-on, LE `0x1f`).
+  A Create Connection shorter than 14 bytes is rejected with
+  Invalid HCI Command Parameters instead of being read as address
+  zero. The event queue reserves headroom for command replies (see
+  above) and counts drops; `hv_bt_hci_stats()` exposes the counters.
+- `devices/bt_adv.{c,h}`: the byte-level advertising packet builder
+  (flags, name fitting, UUID byte order), in plain C so the unit
+  tests cover it. The bridge only converts CoreBluetooth objects
+  into its inputs. Picked up by the iOS build through the
+  `devices/*.c` glob; the test target lists it explicitly.
 - `devices/xhci.{c,h}`: port 3 and the third device. HCI commands
   arrive as class requests on the control endpoint and are picked up
   in the DATA stage; HCI events go out on the interrupt endpoint
@@ -204,9 +228,12 @@ this iPhone/iPad's Bluetooth radio
   `HengeBluetoothBridge.attachIfEnabled()` in SessionView); the
   managers are created on the main queue, and transport callbacks hop
   there from the guest CPU thread. Discovery reports are rate limited
-  to one per peripheral per second. Detach (called through a weak
-  reference from `henge-vm.c` before the board is freed) clears the
-  transport synchronously and stops the managers on the main queue.
+  to one per peripheral per second, and the guest's Filter Duplicates
+  setting is passed through to the scan options (and remembered, so
+  a scan restarted when Bluetooth powers on late keeps it). Detach
+  (called through a weak reference from `henge-vm.c` before the board
+  is freed) clears the transport synchronously and stops the managers
+  on the main queue.
 - `ios/Henge/Bluetooth/HengeBluetoothBridge.swift`: the Settings
   toggle (`henge.bluetooth.enabled`, on by default), the attach
   call, and the one-line status shown under the toggle.
@@ -237,7 +264,10 @@ On a phone, after sideloading a build from this branch:
    guest builds; service UUIDs go out with it, manufacturer data
    does not).
 3. `HV_XHCI_LOG=1` in `henge-env.txt` logs the guest's USB control
-   requests, including the Bluetooth ones, to `henge.log`.
+   requests, including the Bluetooth ones, to `henge.log`. It also
+   logs each unhandled HCI opcode once and any dropped HCI events,
+   which is the first thing to check if the guest's Bluetooth stack
+   stalls or the controller seems to ignore a command.
 4. AirDrop: open Finder > AirDrop on the guest. It will show the
    AirDrop window, but the guest will not appear as an AirDrop target
    on other devices, and no other device will appear as a target in
@@ -246,6 +276,19 @@ On a phone, after sideloading a build from this branch:
 
 ## Open questions (for the next person)
 
+- Is the 16-bit UUID reversal right on a real device? The fix rests
+  on documentation, not a measurement: `CBUUID.data` is big-endian
+  and the air format is little-endian (Plugin.BLE's iOS code reverses
+  `CBUUID.data` for the same reason). The definitive check is still
+  to print `[CBUUID UUIDWithString:@"180D"].data` on a Mac or device
+  and confirm it is `<18 0d>`, then watch a scan result advertising
+  0x180D reach the guest as bytes `0d 18` in an AD `0x03` field.
+- The reverse direction may have the same byte-order bug: when the
+  guest advertises a 128-bit service UUID, the bridge passes the
+  little-endian air bytes straight to `[CBUUID UUIDWithData:]`,
+  which expects big-endian order, so the UUID nearby devices see
+  may be byte-reversed. Suspected, not verified, and deliberately
+  left out of the follow-up fixes -- check it the same way as above.
 - BLE connections: the address-to-peripheral mapping is solved in
   principle (a synthetic-address-to-`CBPeripheral` table, since
   discovery hands the bridge real `CBPeripheral` objects). The

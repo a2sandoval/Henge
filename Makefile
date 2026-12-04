@@ -113,8 +113,8 @@ $(B)/test_devices: tests/test_devices.c tests/devices_programs.S tests/harness.S
 $(B)/test_dt_fixup: tests/test_dt_fixup.c host/dt_fixup.c host/dt_fixup.h | $(B)
 	$(CC) $(CFLAGS) tests/test_dt_fixup.c host/dt_fixup.c -o $@
 # The virtual Bluetooth HCI controller: pure C, no machine needed.
-$(B)/test_bt_hci: tests/test_bt_hci.c devices/bt_hci.c devices/bt_hci.h | $(B)
-	$(CC) $(CFLAGS) tests/test_bt_hci.c devices/bt_hci.c -o $@
+$(B)/test_bt_hci: tests/test_bt_hci.c devices/bt_hci.c devices/bt_hci.h devices/bt_adv.c devices/bt_adv.h | $(B)
+	$(CC) $(CFLAGS) tests/test_bt_hci.c devices/bt_hci.c devices/bt_adv.c -o $@
 test-bt-hci: $(B)/test_bt_hci
 	$(B)/test_bt_hci
 .PHONY: test-bt-hci

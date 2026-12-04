@@ -6,6 +6,7 @@
 
 #include <stdio.h>
 
+#include "bt_adv.h"
 #include "bt_hci.h"
 #include "vm.h"
 #include "xhci.h"
@@ -52,6 +53,9 @@
 @property (nonatomic, strong) CBCentralManager *central;
 @property (nonatomic, strong) CBPeripheralManager *peripheral;
 @property (nonatomic) BOOL wantScan;
+/* The guest's Filter Duplicates byte from LE Set Scan Enable, so a
+   scan restarted when Bluetooth powers on late keeps the setting. */
+@property (nonatomic) BOOL filterDuplicates;
 @property (nonatomic, strong) NSDictionary<NSString *, id> *pendingAdvertisement;
 /* Last LE Advertising Report forwarded per peripheral, for the 1-second
    rate limit in didDiscoverPeripheral (below). Main queue only. */
@@ -67,44 +71,41 @@ static HengeBTBridge *sharedBridge(void) {
 
 /* --- advertisement data: CoreBluetooth dict <-> raw BLE bytes --- */
 
-/* One TLV field into a 31-byte advertising packet. Returns NO when full. */
-static BOOL bt_adv_put(uint8_t *out, uint8_t *len, uint8_t type, const void *data, uint8_t n) {
-    if (*len + 2u + n > 31) return NO;
-    out[*len] = (uint8_t)(n + 1);
-    out[*len + 1] = type;
-    if (n) memcpy(out + *len + 2, data, n);
-    *len += (uint8_t)(2 + n);
-    return YES;
-}
-
+/* Discovery direction: the host's advertisement dictionary becomes the
+   raw 31-byte packet the guest sees. The byte work lives in
+   devices/bt_adv.c (plain C, unit-tested); this only converts
+   CoreBluetooth objects into its inputs. UUIDs arrive in CBUUID.data
+   (big-endian) order and are reversed to little-endian by the builder. */
 static NSData *bt_adv_data_from_dictionary(NSDictionary<NSString *, id> *adv) {
     uint8_t out[31];
-    uint8_t len = 0;
-    uint8_t flags = 0x06; /* LE General Discoverable, BR/EDR not supported */
-    bt_adv_put(out, &len, 0x01, &flags, 1);
     NSString *name = adv[CBAdvertisementDataLocalNameKey];
-    if ([name isKindOfClass:[NSString class]]) {
-        NSData *nameData = [name dataUsingEncoding:NSUTF8StringEncoding];
-        if (nameData.length) bt_adv_put(out, &len, nameData.length <= 29 ? 0x09 : 0x08,
-                                        nameData.bytes, (uint8_t)(nameData.length < 29 ? nameData.length : 29));
-    }
+    NSData *nameData = [name isKindOfClass:[NSString class]]
+        ? [name dataUsingEncoding:NSUTF8StringEncoding] : nil;
     NSArray<CBUUID *> *services = adv[CBAdvertisementDataServiceUUIDsKey];
+    NSMutableData *uuid16 = [NSMutableData data];
+    NSMutableData *uuid128 = [NSMutableData data];
     if ([services isKindOfClass:[NSArray class]]) {
-        NSMutableData *uuid16 = [NSMutableData data];
         for (CBUUID *uuid in services) {
             NSData *d = uuid.data;
             if (d.length == 2) [uuid16 appendData:d];
+            else if (d.length == 16) [uuid128 appendData:d];
         }
-        if (uuid16.length) bt_adv_put(out, &len, 0x03, uuid16.bytes, (uint8_t)uuid16.length);
     }
     NSData *mfr = adv[CBAdvertisementDataManufacturerDataKey];
-    if ([mfr isKindOfClass:[NSData class]] && mfr.length)
-        bt_adv_put(out, &len, 0xff, mfr.bytes, (uint8_t)(mfr.length < 29 ? mfr.length : 29));
+    if (![mfr isKindOfClass:[NSData class]]) mfr = nil;
     NSNumber *tx = adv[CBAdvertisementDataTxPowerLevelKey];
+    int8_t power = 0;
+    const int8_t *txp = NULL;
     if ([tx isKindOfClass:[NSNumber class]]) {
-        int8_t power = (int8_t)tx.intValue;
-        bt_adv_put(out, &len, 0x0a, &power, 1);
+        power = (int8_t)tx.intValue;
+        txp = &power;
     }
+    size_t len = hv_bt_adv_build(out,
+                                 nameData.bytes, nameData.length,
+                                 uuid16.bytes, uuid16.length,
+                                 uuid128.bytes, uuid128.length,
+                                 mfr.bytes, mfr.length,
+                                 txp);
     return [NSData dataWithBytes:out length:len];
 }
 
@@ -181,14 +182,15 @@ static void bt_adv_stop(void *opaque) {
     });
 }
 
-static void bt_scan_start(void *opaque) {
+static void bt_scan_start(void *opaque, int filter_duplicates) {
     HengeBTBridge *bridge = (__bridge HengeBTBridge *)opaque;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!bridge.bt) return;
         bridge.wantScan = YES;
+        bridge.filterDuplicates = filter_duplicates != 0;
         if (bridge.central.state == CBManagerStatePoweredOn)
             [bridge.central scanForPeripheralsWithServices:nil
-                                                   options:@{CBCentralManagerScanOptionAllowDuplicatesKey: @YES}];
+                                                   options:@{CBCentralManagerScanOptionAllowDuplicatesKey: bridge.filterDuplicates ? @NO : @YES}];
     });
 }
 
@@ -270,7 +272,7 @@ static void bt_scan_stop(void *opaque) {
 - (void)centralManagerDidUpdateState:(CBCentralManager *)central {
     if (central.state == CBManagerStatePoweredOn && self.wantScan)
         [central scanForPeripheralsWithServices:nil
-                                        options:@{CBCentralManagerScanOptionAllowDuplicatesKey: @YES}];
+                                        options:@{CBCentralManagerScanOptionAllowDuplicatesKey: self.filterDuplicates ? @NO : @YES}];
 }
 
 - (void)centralManager:(CBCentralManager *)central

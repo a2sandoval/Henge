@@ -1,7 +1,42 @@
 #include "bt_hci.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+/* Bring-up diagnostics, behind the same flag the xHCI code logs
+   under (HV_XHCI_LOG). getenv is called on every check, not cached:
+   the log sites are rare (an unhandled opcode, a drop), and a cached
+   value would ignore a flag set after the first call. */
+static int bt_log_enabled(void) { return getenv("HV_XHCI_LOG") != NULL; }
+
+/* Each unhandled opcode is logged once, so a guest that keeps sending
+   one does not flood stderr. The seen-set is process-lifetime on
+   purpose: it is a diagnostic, and a second session sending the same
+   opcode has nothing new to say. Recorded only when actually logging,
+   so an opcode first seen with the flag off still logs once the flag
+   is on. */
+static void bt_log_unhandled(uint16_t opcode) {
+    if (!bt_log_enabled()) return;
+    static uint16_t seen[16];
+    static size_t nseen;
+    for (size_t i = 0; i < nseen; i++) if (seen[i] == opcode) return;
+    if (nseen < sizeof seen / sizeof seen[0]) seen[nseen++] = opcode;
+    fprintf(stderr, "henge: bluetooth: unhandled HCI opcode 0x%04x\n", opcode);
+}
+
+/* The drop counter, logged when it changes and at most once a second:
+   a burst of scan reports could otherwise write a line per drop. */
+static void bt_dropped_log_locked(HvBtHci *b) {
+    if (!bt_log_enabled()) return;
+    static time_t last;
+    time_t now = time(NULL);
+    if (now == last) return;
+    last = now;
+    fprintf(stderr, "henge: bluetooth: %llu HCI events dropped (queue full)\n",
+            (unsigned long long)b->events_dropped);
+}
 
 /* HCI opcodes (OGF << 10 | OCF). Only the ones the guest asks about at
    bring-up, plus the LE set AirDrop discovery needs, are listed. */
@@ -67,7 +102,21 @@ static void bt_default_masks_locked(HvBtHci *b) {
 
 static void queue_event_locked(HvBtHci *b, const uint8_t *pkt, size_t len) {
     if (len > HV_BT_EVENT_MAX) len = HV_BT_EVENT_MAX;
-    if (b->event_tail - b->event_head >= HV_BT_EVENTS) return; /* full: drop, don't block the guest */
+    uint32_t queued = b->event_tail - b->event_head;
+    if (queued >= HV_BT_EVENTS) { /* full: drop, don't block the guest */
+        b->events_dropped++;
+        bt_dropped_log_locked(b);
+        return;
+    }
+    /* Headroom: once the queue holds HV_BT_EVENTS - 8 events, only
+       events that are not LE advertising reports get in. A burst of
+       scan reports used to swallow Command Complete / Command Status
+       replies, stalling the guest's HCI command until it timed out. */
+    if (queued >= HV_BT_EVENTS - 8 && len >= 3 && pkt[0] == 0x3e && pkt[2] == 0x02) {
+        b->events_dropped++;
+        bt_dropped_log_locked(b);
+        return;
+    }
     unsigned at = b->event_tail % HV_BT_EVENTS;
     memcpy(b->events[at], pkt, len);
     b->event_len[at] = (uint16_t)len;
@@ -154,6 +203,7 @@ void hv_bt_hci_reset(HvBtHci *b) {
     b->pending_create_handle = 0;
     b->event_head = b->event_tail = 0;
     b->acl_head = b->acl_tail = 0;
+    b->events_dropped = 0; /* the only thing that resets this counter */
     bt_default_masks_locked(b);
     pthread_mutex_unlock(&b->mu);
     /* Stop the host radio outside the lock: the callbacks can call back in. */
@@ -172,6 +222,19 @@ void hv_bt_hci_set_transport(HvBtHci *b, const HvBtTransport *t) {
    after dropping the lock (callbacks can call back into this file). */
 enum bt_action { ACT_NONE, ACT_ADV_START, ACT_ADV_STOP, ACT_SCAN_START, ACT_SCAN_STOP, ACT_CONNECT };
 
+HvBtHciStats hv_bt_hci_stats(HvBtHci *b) {
+    HvBtHciStats s = {0};
+    if (!b) return s;
+    pthread_mutex_lock(&b->mu);
+    s.commands = b->commands;
+    s.events_sent = b->events_sent;
+    s.events_dropped = b->events_dropped;
+    s.acl_out = b->acl_out;
+    s.acl_dropped = b->acl_dropped;
+    pthread_mutex_unlock(&b->mu);
+    return s;
+}
+
 int hv_bt_hci_command(HvBtHci *b, const uint8_t *pkt, size_t len) {
     if (!b || !pkt || len < 3) return -1;
     uint16_t opcode = (uint16_t)(pkt[0] | pkt[1] << 8);
@@ -181,6 +244,7 @@ int hv_bt_hci_command(HvBtHci *b, const uint8_t *pkt, size_t len) {
     b->commands++;
 
     enum bt_action act = ACT_NONE;
+    int scan_filter = 0; /* LE Set Scan Enable's Filter Duplicates byte */
     pthread_mutex_lock(&b->mu);
     switch (opcode) {
     case OP_RESET: {
@@ -192,6 +256,7 @@ int hv_bt_hci_command(HvBtHci *b, const uint8_t *pkt, size_t len) {
         b->pending_create_handle = 0;
         b->event_head = b->event_tail = 0;
         b->acl_head = b->acl_tail = 0;
+        b->events_dropped = 0; /* the only thing that resets this counter */
         bt_default_masks_locked(b);
         cmd_complete_locked(b, opcode, HCI_SUCCESS, NULL, 0);
         act = ACT_ADV_STOP; /* tail stops advertising and scanning both */
@@ -407,14 +472,24 @@ int hv_bt_hci_command(HvBtHci *b, const uint8_t *pkt, size_t len) {
     case OP_LE_SET_SCAN_ENABLE:
         if (plen >= 1) {
             b->scan_enabled = p[0] != 0;
+            /* Filter Duplicates is the second parameter. A one-byte
+               packet is malformed but tolerated: duplicates allowed,
+               as before. */
+            scan_filter = plen >= 2 && p[1] != 0;
             act = b->scan_enabled ? ACT_SCAN_START : ACT_SCAN_STOP;
         }
         cmd_complete_locked(b, opcode, HCI_SUCCESS, NULL, 0);
         break;
     case OP_LE_CREATE_CONNECTION: {
-        /* 25 params; peer address type at +7, peer address at +8. */
-        uint8_t addr_type = plen >= 14 ? p[7] : 0;
-        const uint8_t *addr = plen >= 14 ? p + 8 : (const uint8_t *)"\0\0\0\0\0\0";
+        /* 25 params; peer address type at +7, peer address at +8. A
+           packet too short to hold the address is rejected outright
+           instead of being treated as address zero. */
+        if (plen < 14) {
+            cmd_complete_locked(b, opcode, HCI_INVALID_PARAMS, NULL, 0);
+            break;
+        }
+        uint8_t addr_type = p[7];
+        const uint8_t *addr = p + 8;
         cmd_status_locked(b, opcode, HCI_SUCCESS);
         if (b->transport.connect) {
             memcpy(b->pending_create_addr, addr, 6);
@@ -459,6 +534,7 @@ int hv_bt_hci_command(HvBtHci *b, const uint8_t *pkt, size_t len) {
         break;
     }
     default:
+        bt_log_unhandled(opcode);
         cmd_complete_locked(b, opcode, HCI_UNKNOWN_COMMAND, NULL, 0);
         break;
     }
@@ -485,7 +561,7 @@ int hv_bt_hci_command(HvBtHci *b, const uint8_t *pkt, size_t len) {
         if (opcode == OP_RESET && t.scan_stop) t.scan_stop(t.opaque);
         break;
     case ACT_SCAN_START:
-        if (t.scan_start) t.scan_start(t.opaque);
+        if (t.scan_start) t.scan_start(t.opaque, scan_filter);
         break;
     case ACT_SCAN_STOP:
         if (t.scan_stop) t.scan_stop(t.opaque);

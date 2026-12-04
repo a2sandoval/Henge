@@ -1,6 +1,9 @@
 /* devices/bt_hci.c: the virtual CSR8510 HCI controller. No USB, no radio:
    a fake transport records what the guest asked the host to do, and the
-   test drives the HCI commands the guest sends at bring-up. */
+   test drives the HCI commands the guest sends at bring-up.
+   _POSIX_C_SOURCE for setenv (the diagnostics test turns logging on). */
+#define _POSIX_C_SOURCE 200809L
+#include "bt_adv.h"
 #include "bt_hci.h"
 
 #include <stdio.h>
@@ -11,6 +14,7 @@ static int failures;
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
 
 static int adv_starts, adv_stops, scan_starts, scan_stops;
+static int last_scan_filter;
 static uint8_t last_adv[31];
 static uint8_t last_adv_len;
 
@@ -22,8 +26,27 @@ static void fake_adv_start(void *opaque, const uint8_t *adv, uint8_t adv_len,
     if (adv_len) memcpy(last_adv, adv, adv_len);
 }
 static void fake_adv_stop(void *opaque) { (void)opaque; adv_stops++; }
-static void fake_scan_start(void *opaque) { (void)opaque; scan_starts++; }
+static void fake_scan_start(void *opaque, int filter_duplicates) {
+    (void)opaque;
+    scan_starts++;
+    last_scan_filter = filter_duplicates;
+}
 static void fake_scan_stop(void *opaque) { (void)opaque; scan_stops++; }
+
+/* Find an AD field of type in pkt (len bytes); returns its data, or NULL. */
+static const uint8_t *adv_field(const uint8_t *pkt, size_t len, uint8_t type, size_t *dlen) {
+    size_t i = 0;
+    while (i + 1 < len) {
+        uint8_t flen = pkt[i];
+        if (flen == 0 || i + 1 + flen > len) break;
+        if (pkt[i + 1] == type) {
+            *dlen = flen - 1;
+            return pkt + i + 2;
+        }
+        i += 1 + flen;
+    }
+    return NULL;
+}
 
 /* Send one HCI command, then drain the first event. Returns the event length. */
 static int cmd(HvBtHci *b, uint16_t opcode, const uint8_t *params, uint8_t plen, uint8_t *ev) {
@@ -36,6 +59,17 @@ static int cmd(HvBtHci *b, uint16_t opcode, const uint8_t *params, uint8_t plen,
     return hv_bt_hci_poll_event(b, ev, HV_BT_EVENT_MAX);
 }
 
+/* Send one HCI command without draining: the reply stays queued, so
+   the test can check where it landed among other events. */
+static void send_cmd(HvBtHci *b, uint16_t opcode, const uint8_t *params, uint8_t plen) {
+    uint8_t pkt[259];
+    pkt[0] = (uint8_t)(opcode & 0xff);
+    pkt[1] = (uint8_t)(opcode >> 8);
+    pkt[2] = plen;
+    if (plen) memcpy(pkt + 3, params, plen);
+    CHECK(hv_bt_hci_command(b, pkt, 3u + plen) == 0);
+}
+
 /* The first event must be Command Complete for opcode, with this status. */
 static void expect_complete(uint8_t *ev, int len, uint16_t opcode, uint8_t status) {
     CHECK(len >= 6);
@@ -45,6 +79,59 @@ static void expect_complete(uint8_t *ev, int len, uint16_t opcode, uint8_t statu
 }
 
 int main(void) {
+    /* --- advertisement builder (devices/bt_adv.c): no controller needed --- */
+    uint8_t pkt[31];
+    size_t plen, dlen;
+    const uint8_t *f;
+    /* Empty inputs: flags only. */
+    plen = hv_bt_adv_build(pkt, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL);
+    CHECK(plen == 3 && pkt[0] == 2 && pkt[1] == 0x01 && pkt[2] == 0x06);
+    /* 16-bit UUID 0x180D (CBUUID.data order <18 0d>) goes on the air
+       little-endian: 0d 18 in an AD 0x03 field. */
+    static const uint8_t uuid16_be[2] = {0x18, 0x0d};
+    plen = hv_bt_adv_build(pkt, NULL, 0, uuid16_be, 2, NULL, 0, NULL, 0, NULL);
+    f = adv_field(pkt, plen, 0x03, &dlen);
+    CHECK(f && dlen == 2 && f[0] == 0x0d && f[1] == 0x18);
+    /* A 26-byte name fills the packet exactly as a complete name. */
+    static const char name26[] = "abcdefghijklmnopqrstuvwxyz";
+    plen = hv_bt_adv_build(pkt, (const uint8_t *)name26, 26, NULL, 0, NULL, 0, NULL, 0, NULL);
+    CHECK(plen == 31);
+    f = adv_field(pkt, plen, 0x09, &dlen);
+    CHECK(f && dlen == 26 && memcmp(f, name26, 26) == 0);
+    CHECK(adv_field(pkt, plen, 0x08, &dlen) == NULL);
+    /* A 40-byte name is shortened to its first 26 bytes. */
+    static const char name40[] = "abcdefghijklmnopqrstuvwxyz0123456789ABCD";
+    plen = hv_bt_adv_build(pkt, (const uint8_t *)name40, 40, NULL, 0, NULL, 0, NULL, 0, NULL);
+    CHECK(plen == 31);
+    f = adv_field(pkt, plen, 0x08, &dlen);
+    CHECK(f && dlen == 26 && memcmp(f, name40, 26) == 0);
+    CHECK(adv_field(pkt, plen, 0x09, &dlen) == NULL);
+    /* A 128-bit UUID (CBUUID.data order) is reversed into AD 0x07. */
+    static const uint8_t uuid128_be[16] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+                                           0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+    plen = hv_bt_adv_build(pkt, NULL, 0, NULL, 0, uuid128_be, 16, NULL, 0, NULL);
+    f = adv_field(pkt, plen, 0x07, &dlen);
+    CHECK(f && dlen == 16 && f[0] == 0xff && f[15] == 0x00);
+    /* Two 128-bit UUIDs cannot both fit: the first goes out as
+       incomplete (0x06), the second is skipped, not truncated. */
+    static const uint8_t uuid128_two[32] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+                                            0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+                                            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+                                            0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10};
+    plen = hv_bt_adv_build(pkt, NULL, 0, NULL, 0, uuid128_two, 32, NULL, 0, NULL);
+    f = adv_field(pkt, plen, 0x06, &dlen);
+    CHECK(f && dlen == 16 && f[0] == 0xff && f[15] == 0x00);
+    CHECK(adv_field(pkt, plen, 0x07, &dlen) == NULL);
+    /* Manufacturer data that does not fit is skipped, not truncated. */
+    static const uint8_t mfr_big[27] = {0};
+    plen = hv_bt_adv_build(pkt, NULL, 0, NULL, 0, NULL, 0, mfr_big, 27, NULL);
+    CHECK(plen == 3 && adv_field(pkt, plen, 0xff, &dlen) == NULL);
+    /* TX power is carried when it fits. */
+    int8_t tx = -4;
+    plen = hv_bt_adv_build(pkt, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &tx);
+    f = adv_field(pkt, plen, 0x0a, &dlen);
+    CHECK(f && dlen == 1 && (int8_t)f[0] == -4);
+
     static const uint8_t addr[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x02};
     HvBtHci *b = hv_bt_hci_create(addr);
     CHECK(b != NULL);
@@ -220,6 +307,125 @@ int main(void) {
     for (int i = 0; i < 8; i++) CHECK(b->event_mask[i] == 0xff);
     CHECK(((uint8_t *)b->le_event_mask)[0] == 0x1f);
     for (int i = 1; i < 8; i++) CHECK(((uint8_t *)b->le_event_mask)[i] == 0);
+
+    /* LE Set Scan Enable honours Filter Duplicates (item 3): the flag
+       reaches the transport, and a one-byte packet (no flag byte)
+       allows duplicates, as before. */
+    int ss = scan_starts, sp = scan_stops;
+    uint8_t scan_filter[2] = {1, 1};
+    n = cmd(b, 0x200c, scan_filter, 2, ev);
+    expect_complete(ev, n, 0x200c, 0);
+    CHECK(scan_starts == ss + 1 && last_scan_filter == 1);
+    n = cmd(b, 0x200c, off, 1, ev);
+    expect_complete(ev, n, 0x200c, 0);
+    CHECK(scan_stops == sp + 1);
+    uint8_t scan_nofilter[2] = {1, 0};
+    n = cmd(b, 0x200c, scan_nofilter, 2, ev);
+    expect_complete(ev, n, 0x200c, 0);
+    CHECK(scan_starts == ss + 2 && last_scan_filter == 0);
+    n = cmd(b, 0x200c, off, 1, ev);
+    expect_complete(ev, n, 0x200c, 0);
+    CHECK(scan_stops == sp + 2);
+    n = cmd(b, 0x200c, on, 1, ev);
+    expect_complete(ev, n, 0x200c, 0);
+    CHECK(scan_starts == ss + 3 && last_scan_filter == 0);
+    n = cmd(b, 0x200c, off, 1, ev);
+    expect_complete(ev, n, 0x200c, 0);
+    CHECK(scan_stops == sp + 3);
+
+    /* Queue headroom (item 1): advertising reports stop being accepted
+       once the queue holds 56 events, but a command reply still gets
+       in -- and the drops are counted. */
+    send_cmd(b, 0x200c, scan_nofilter, 2); /* scanning on */
+    n = hv_bt_hci_poll_event(b, ev, sizeof ev);
+    expect_complete(ev, n, 0x200c, 0);
+    for (int i = 0; i < 56; i++)
+        hv_bt_hci_le_report(b, peer, 0, -60, peer_adv, sizeof peer_adv);
+    CHECK(hv_bt_hci_stats(b).events_dropped == 0);
+    for (int i = 0; i < 10; i++)
+        hv_bt_hci_le_report(b, peer, 0, -60, peer_adv, sizeof peer_adv);
+    CHECK(hv_bt_hci_stats(b).events_dropped == 10);
+    send_cmd(b, 0x1009, NULL, 0); /* Read BD ADDR */
+    CHECK(hv_bt_hci_stats(b).events_dropped == 10); /* the reply got in */
+    int drained = 0;
+    uint8_t last_ev[HV_BT_EVENT_MAX];
+    int last_n = 0;
+    while ((n = hv_bt_hci_poll_event(b, ev, sizeof ev)) > 0) {
+        drained++;
+        last_n = n;
+        memcpy(last_ev, ev, (size_t)n);
+    }
+    CHECK(drained == 57);
+    expect_complete(last_ev, last_n, 0x1009, 0);
+    /* Fill the queue completely: 56 reports + 8 command replies. */
+    for (int i = 0; i < 56; i++)
+        hv_bt_hci_le_report(b, peer, 0, -60, peer_adv, sizeof peer_adv);
+    for (int i = 0; i < 8; i++) send_cmd(b, 0x1009, NULL, 0);
+    CHECK(hv_bt_hci_stats(b).events_dropped == 10);
+    send_cmd(b, 0x1009, NULL, 0); /* a ninth reply has nowhere to go */
+    CHECK(hv_bt_hci_stats(b).events_dropped == 11);
+    drained = 0;
+    int completes = 0;
+    while ((n = hv_bt_hci_poll_event(b, ev, sizeof ev)) > 0) {
+        drained++;
+        if (n >= 6 && ev[0] == 0x0e && ev[3] == 0x09 && ev[4] == 0x10) completes++;
+    }
+    CHECK(drained == 64 && completes == 8);
+    /* Reset is the only thing that clears the drop counter. */
+    n = cmd(b, 0x0c03, NULL, 0, ev);
+    expect_complete(ev, n, 0x0c03, 0);
+    CHECK(hv_bt_hci_poll_event(b, ev, sizeof ev) == 0);
+    CHECK(hv_bt_hci_stats(b).events_dropped == 0);
+
+    /* Reset while a scan is running stops the radio and drops the queue. */
+    ss = scan_starts;
+    sp = scan_stops;
+    send_cmd(b, 0x200c, scan_nofilter, 2);
+    n = hv_bt_hci_poll_event(b, ev, sizeof ev);
+    expect_complete(ev, n, 0x200c, 0);
+    CHECK(scan_starts == ss + 1 && b->scan_enabled);
+    hv_bt_hci_le_report(b, peer, 0, -60, peer_adv, sizeof peer_adv);
+    n = cmd(b, 0x0c03, NULL, 0, ev);
+    expect_complete(ev, n, 0x0c03, 0);
+    CHECK(hv_bt_hci_poll_event(b, ev, sizeof ev) == 0); /* the report is gone */
+    CHECK(!b->scan_enabled && scan_stops == sp + 1);
+    hv_bt_hci_le_report(b, peer, 0, -60, peer_adv, sizeof peer_adv);
+    CHECK(hv_bt_hci_poll_event(b, ev, sizeof ev) == 0); /* not scanning: ignored */
+
+    /* A short LE Create Connection is rejected with Invalid HCI
+       Command Parameters, not read as address zero. */
+    uint8_t short_cc[13] = {0};
+    n = cmd(b, 0x200d, short_cc, sizeof short_cc, ev);
+    expect_complete(ev, n, 0x200d, 0x12);
+    CHECK(hv_bt_hci_poll_event(b, ev, sizeof ev) == 0); /* no Status, no Complete */
+    n = cmd(b, 0x200d, NULL, 0, ev);
+    expect_complete(ev, n, 0x200d, 0x12);
+    CHECK(hv_bt_hci_poll_event(b, ev, sizeof ev) == 0);
+
+    /* Diagnostics (item 4): with HV_XHCI_LOG set, an unhandled opcode
+       logs exactly one line no matter how often it is sent. This runs
+       last: stderr is redirected to a file from here on. */
+    setenv("HV_XHCI_LOG", "1", 1);
+    const char *logpath = "/tmp/test_bt_hci_unhandled.log";
+    remove(logpath);
+    CHECK(freopen(logpath, "w", stderr) != NULL);
+    n = cmd(b, 0x0c99, NULL, 0, ev);
+    expect_complete(ev, n, 0x0c99, 0x01);
+    n = cmd(b, 0x0c99, NULL, 0, ev);
+    expect_complete(ev, n, 0x0c99, 0x01);
+    fflush(stderr);
+    FILE *lf = fopen(logpath, "r");
+    CHECK(lf != NULL);
+    int log_lines = 0;
+    if (lf) {
+        char line[256];
+        while (fgets(line, sizeof line, lf))
+            if (strstr(line, "unhandled HCI opcode 0x0c99")) log_lines++;
+        fclose(lf);
+    }
+    printf("unhandled-opcode log lines: %d\n", log_lines);
+    CHECK(log_lines == 1);
+    remove(logpath);
 
     hv_bt_hci_destroy(b);
     if (failures) {
