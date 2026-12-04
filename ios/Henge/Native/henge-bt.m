@@ -1,0 +1,258 @@
+#import "henge-bt.h"
+
+#import <CoreBluetooth/CoreBluetooth.h>
+#import <Foundation/Foundation.h>
+#import <uuid/uuid.h>
+
+#include <stdio.h>
+
+#include "bt_hci.h"
+#include "vm.h"
+#include "xhci.h"
+
+/* The host radio for the guest's virtual CSR8510.
+ *
+ * What this is: a CoreBluetooth bridge for BLE discovery only.
+ *  - Guest LE advertising -> CBPeripheralManager advertising.
+ *  - Guest LE scanning -> CBCentralManager scanning, with what the host
+ *    hears reported back as LE Advertising Reports.
+ *
+ * What it is not, and why:
+ *  - iOS never exposes a BLE peripheral's real BD_ADDR to an app, so the
+ *    addresses reported to the guest are synthetic: 0x02 (locally
+ *    administered, unicast) plus five bytes hashed from the peripheral's
+ *    CoreBluetooth identifier, stable for the session. They are real
+ *    enough for the guest to list and show nearby devices, and they are
+ *    NOT the devices' actual addresses.
+ *  - Because of that, a guest LE Create Connection cannot be mapped back
+ *    to a CBPeripheral, so the HCI core answers it with a failed
+ *    Connection Complete (Page Timeout) instead of pretending to
+ *    connect. BLE connections, classic Bluetooth (audio, HID, file
+ *    transfer over classic), and AirDrop are Phase 2 or impossible on
+ *    stock iOS -- see docs/bluetooth-airdrop.md. Do not "fix" this by
+ *    inventing a connection: the guest would then try to use an ACL
+ *    handle that has no peer.
+ *  - CoreBluetooth calls must happen on the main queue (the managers
+ *    are created with queue:nil, i.e. the main queue). The HCI core
+ *    calls the transport from the guest CPU thread, so every callback
+ *    below hops to the main queue first. hv_bt_hci_le_report is
+ *    thread-safe and is called from the delegate callbacks on the main
+ *    queue.
+ *
+ * This file is app-target only (ios/project.yml compiles Henge/Native
+ * into the app, not into libhengevm.a), so the Mac command-line tool
+ * and the Mac tests never link CoreBluetooth.
+ */
+
+@interface HengeBTBridge : NSObject <CBCentralManagerDelegate, CBPeripheralManagerDelegate>
+@property (nonatomic) HvBtHci *bt;
+@property (nonatomic, strong) CBCentralManager *central;
+@property (nonatomic, strong) CBPeripheralManager *peripheral;
+@property (nonatomic) BOOL wantScan;
+@property (nonatomic, strong) NSDictionary<NSString *, id> *pendingAdvertisement;
+@end
+
+static HengeBTBridge *sharedBridge(void) {
+    static HengeBTBridge *bridge;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ bridge = [[HengeBTBridge alloc] init]; });
+    return bridge;
+}
+
+/* --- advertisement data: CoreBluetooth dict <-> raw BLE bytes --- */
+
+/* One TLV field into a 31-byte advertising packet. Returns NO when full. */
+static BOOL bt_adv_put(uint8_t *out, uint8_t *len, uint8_t type, const void *data, uint8_t n) {
+    if (*len + 2u + n > 31) return NO;
+    out[*len] = (uint8_t)(n + 1);
+    out[*len + 1] = type;
+    if (n) memcpy(out + *len + 2, data, n);
+    *len += (uint8_t)(2 + n);
+    return YES;
+}
+
+static NSData *bt_adv_data_from_dictionary(NSDictionary<NSString *, id> *adv) {
+    uint8_t out[31];
+    uint8_t len = 0;
+    uint8_t flags = 0x06; /* LE General Discoverable, BR/EDR not supported */
+    bt_adv_put(out, &len, 0x01, &flags, 1);
+    NSString *name = adv[CBAdvertisementDataLocalNameKey];
+    if ([name isKindOfClass:[NSString class]]) {
+        NSData *nameData = [name dataUsingEncoding:NSUTF8StringEncoding];
+        if (nameData.length) bt_adv_put(out, &len, nameData.length <= 29 ? 0x09 : 0x08,
+                                        nameData.bytes, (uint8_t)(nameData.length < 29 ? nameData.length : 29));
+    }
+    NSArray<CBUUID *> *services = adv[CBAdvertisementDataServiceUUIDsKey];
+    if ([services isKindOfClass:[NSArray class]]) {
+        NSMutableData *uuid16 = [NSMutableData data];
+        for (CBUUID *uuid in services) {
+            NSData *d = uuid.data;
+            if (d.length == 2) [uuid16 appendData:d];
+        }
+        if (uuid16.length) bt_adv_put(out, &len, 0x03, uuid16.bytes, (uint8_t)uuid16.length);
+    }
+    NSData *mfr = adv[CBAdvertisementDataManufacturerDataKey];
+    if ([mfr isKindOfClass:[NSData class]] && mfr.length)
+        bt_adv_put(out, &len, 0xff, mfr.bytes, (uint8_t)(mfr.length < 29 ? mfr.length : 29));
+    NSNumber *tx = adv[CBAdvertisementDataTxPowerLevelKey];
+    if ([tx isKindOfClass:[NSNumber class]]) {
+        int8_t power = (int8_t)tx.intValue;
+        bt_adv_put(out, &len, 0x0a, &power, 1);
+    }
+    return [NSData dataWithBytes:out length:len];
+}
+
+static NSDictionary<NSString *, id> *bt_dictionary_from_adv_data(const uint8_t *adv, uint8_t adv_len,
+                                                                  const uint8_t *scan_rsp, uint8_t scan_rsp_len) {
+    NSMutableDictionary<NSString *, id> *dict = [NSMutableDictionary dictionary];
+    /* Parse both the advertising packet and the scan response: the name
+       usually lives in the response, the services in the packet. */
+    const uint8_t *packets[2] = {adv, scan_rsp};
+    uint8_t lens[2] = {adv_len, scan_rsp_len};
+    NSMutableArray<CBUUID *> *services = [NSMutableArray array];
+    for (int k = 0; k < 2; k++) {
+        const uint8_t *p = packets[k];
+        uint8_t n = lens[k];
+        uint8_t i = 0;
+        while (i + 1 < n) {
+            uint8_t field_len = p[i];
+            if (field_len == 0 || i + 1 + field_len > n) break;
+            uint8_t type = p[i + 1];
+            const uint8_t *data = p + i + 2;
+            uint8_t data_len = (uint8_t)(field_len - 1);
+            if ((type == 0x08 || type == 0x09) && !dict[CBAdvertisementDataLocalNameKey]) {
+                NSString *name = [[NSString alloc] initWithBytes:data length:data_len encoding:NSUTF8StringEncoding];
+                if (name) dict[CBAdvertisementDataLocalNameKey] = name;
+            } else if (type == 0x03 || type == 0x06) {
+                for (uint8_t j = 0; j + 1 < data_len; j += 2) {
+                    uint16_t uuid16 = (uint16_t)(data[j] | data[j + 1] << 8);
+                    [services addObject:[CBUUID UUIDWith16Bit:uuid16]];
+                }
+            } else if (type == 0x07) {
+                for (uint8_t j = 0; j + 15 < data_len; j += 16)
+                    [services addObject:[CBUUID UUIDWithData:[NSData dataWithBytes:data + j length:16]]];
+            } else if (type == 0xff) {
+                dict[CBAdvertisementDataManufacturerDataKey] = [NSData dataWithBytes:data length:data_len];
+            }
+            i += (uint8_t)(1 + field_len);
+        }
+    }
+    if (services.count) dict[CBAdvertisementDataServiceUUIDsKey] = services;
+    return dict;
+}
+
+/* --- transport callbacks (called from the guest CPU thread) --- */
+
+static void bt_adv_start(void *opaque, const uint8_t *adv, uint8_t adv_len,
+                         const uint8_t *scan_rsp, uint8_t scan_rsp_len) {
+    HengeBTBridge *bridge = (__bridge HengeBTBridge *)opaque;
+    NSDictionary *dict = bt_dictionary_from_adv_data(adv, adv_len, scan_rsp, scan_rsp_len);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        bridge.pendingAdvertisement = dict;
+        if (bridge.peripheral.state == CBManagerStatePoweredOn) [bridge.peripheral startAdvertising:dict];
+    });
+}
+
+static void bt_adv_stop(void *opaque) {
+    HengeBTBridge *bridge = (__bridge HengeBTBridge *)opaque;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        bridge.pendingAdvertisement = nil;
+        [bridge.peripheral stopAdvertising];
+    });
+}
+
+static void bt_scan_start(void *opaque) {
+    HengeBTBridge *bridge = (__bridge HengeBTBridge *)opaque;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        bridge.wantScan = YES;
+        if (bridge.central.state == CBManagerStatePoweredOn)
+            [bridge.central scanForPeripheralsWithServices:nil
+                                                   options:@{CBCentralManagerScanOptionAllowDuplicatesKey: @YES}];
+    });
+}
+
+static void bt_scan_stop(void *opaque) {
+    HengeBTBridge *bridge = (__bridge HengeBTBridge *)opaque;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        bridge.wantScan = NO;
+        [bridge.central stopScan];
+    });
+}
+
+@implementation HengeBTBridge
+
+- (void)attach:(HvBtHci *)bt {
+    if (self.bt == bt) return;
+    self.bt = bt;
+    if (!self.central) self.central = [[CBCentralManager alloc] initWithDelegate:self queue:nil];
+    if (!self.peripheral) self.peripheral = [[CBPeripheralManager alloc] initWithDelegate:self queue:nil];
+    HvBtTransport t = {.opaque = (__bridge void *)self,
+                       .advertise_start = bt_adv_start, .advertise_stop = bt_adv_stop,
+                       .scan_start = bt_scan_start, .scan_stop = bt_scan_stop,
+                       .connect = NULL /* see the header comment: no BD_ADDR mapping */};
+    hv_bt_hci_set_transport(bt, &t);
+    fprintf(stderr, "henge: bluetooth bridge attached\n");
+}
+
+- (void)detach {
+    if (!self.bt) return;
+    hv_bt_hci_set_transport(self.bt, NULL);
+    self.bt = NULL;
+    self.wantScan = NO;
+    self.pendingAdvertisement = nil;
+    [self.central stopScan];
+    [self.peripheral stopAdvertising];
+}
+
+/* A synthetic, session-stable address for a discovered peripheral:
+   0x02 plus five bytes of its CoreBluetooth identifier. iOS hides the
+   real BLE address, so this is the only address the guest can ever see
+   for a nearby device -- and the reason connections cannot be made. */
+- (void)syntheticAddressForPeripheral:(CBPeripheral *)peripheral into:(uint8_t[6])addr {
+    uuid_t uuid;
+    [peripheral.identifier getUUIDBytes:uuid];
+    addr[0] = 0x02;
+    for (int i = 0; i < 5; i++) addr[1 + i] = uuid[i];
+}
+
+#pragma mark - CBCentralManagerDelegate
+
+- (void)centralManagerDidUpdateState:(CBCentralManager *)central {
+    if (central.state == CBManagerStatePoweredOn && self.wantScan)
+        [central scanForPeripheralsWithServices:nil
+                                        options:@{CBCentralManagerScanOptionAllowDuplicatesKey: @YES}];
+}
+
+- (void)centralManager:(CBCentralManager *)central
+     didDiscoverPeripheral:(CBPeripheral *)peripheral
+         advertisementData:(NSDictionary<NSString *, id> *)advertisementData
+                      RSSI:(NSNumber *)RSSI {
+    (void)central;
+    if (!self.bt || RSSI.intValue == 127) return;
+    uint8_t addr[6];
+    [self syntheticAddressForPeripheral:peripheral into:addr];
+    NSData *adv = bt_adv_data_from_dictionary(advertisementData);
+    hv_bt_hci_le_report(self.bt, addr, 0, (int8_t)RSSI.intValue,
+                        adv.bytes, (uint8_t)adv.length);
+}
+
+#pragma mark - CBPeripheralManagerDelegate
+
+- (void)peripheralManagerDidUpdateState:(CBPeripheralManager *)peripheral {
+    if (peripheral.state == CBManagerStatePoweredOn && self.pendingAdvertisement)
+        [peripheral startAdvertising:self.pendingAdvertisement];
+}
+
+@end
+
+void henge_bt_attach(void) {
+    HvVmapple *board = hv_vm_board();
+    if (!board || !board->usb) return;
+    HvBtHci *bt = hv_xhci_bt(board->usb);
+    if (!bt) return; /* HV_NO_BT=1 */
+    [sharedBridge() attach:bt];
+}
+
+void henge_bt_detach(void) {
+    [sharedBridge() detach];
+}

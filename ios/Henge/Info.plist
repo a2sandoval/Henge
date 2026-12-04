@@ -61,6 +61,10 @@
 		<string>_remotepairing-pairable-host._tcp</string>
 		<string>_remotepairing._tcp</string>
 	</array>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Henge bridges the Mac's Bluetooth to this device so the Mac can discover nearby Bluetooth Low Energy devices, and nearby devices can discover the Mac. No Bluetooth data leaves the device.</string>
+	<key>NSBluetoothPeripheralUsageDescription</key>
+	<string>Henge bridges the Mac's Bluetooth to this device so the Mac can discover nearby Bluetooth Low Energy devices, and nearby devices can discover the Mac. No Bluetooth data leaves the device.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Henge can use the volume buttons as the trackpad's mouse buttons. Receiving those presses needs the camera active; no video is recorded, saved or shown.</string>
 	<key>NSLocalNetworkUsageDescription</key>

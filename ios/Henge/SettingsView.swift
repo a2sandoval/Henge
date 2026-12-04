@@ -18,6 +18,7 @@ struct SettingsView: View {
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
     @AppStorage(InstantResume.key) private var instantResume = false
     @AppStorage(MacAppsFeature.key) private var macApps = false
+    @AppStorage(HengeBluetoothBridge.enabledKey) private var bluetoothEnabled = true
 
     /// The second footer paragraph: how you click, given the selected input mode.
     private var inputDescription: String {
@@ -127,6 +128,12 @@ struct SettingsView: View {
                 Section("Instant Resume") {
                     Toggle("Resume where you left off", isOn: $instantResume)
                     Text("When you leave Henge, the running Mac is saved to storage, and opening it again picks up where it was in a few seconds, even after iOS closes Henge. The save is about the size of the Mac's memory in use, compressed. The Mac pauses while Henge is in the background, so its sound stops. Experimental.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                .listRowBackground(Desk.card)
+                Section("Bluetooth") {
+                    Toggle("Bluetooth in the Mac", isOn: $bluetoothEnabled)
+                    Text("The Mac sees a Bluetooth controller, so Bluetooth appears in its Settings and it can discover nearby BLE devices -- and nearby devices can discover it. BLE connections and classic Bluetooth don't work yet, and neither does AirDrop: that needs Apple's peer-to-peer Wi-Fi (AWDL), which iOS doesn't expose to apps. Files still move through the shared Henge folder. Applies the next time a Mac starts; turning it on asks for Bluetooth permission.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)

@@ -1,0 +1,215 @@
+# Bluetooth and AirDrop
+
+The guest Mac had no Bluetooth at all: Henge's xHCI controller only had
+two devices (keyboard, trackpad), and its network was virtio Ethernet,
+not Wi-Fi. This branch adds the first half -- a real Bluetooth
+controller the guest can see -- and documents, honestly, why the second
+half (native AirDrop) is not a matter of adding one more device.
+
+## What works now (Phase 1)
+
+- The guest sees a USB Bluetooth controller on xHCI port 3: a CSR8510
+  A10 dongle (USB `0x0a12:0x0001`, Bluetooth 4.0). Bluetooth appears in
+  the guest's Settings, with the address from the config region
+  (`mac_bt0`, `02:48:56:4d:00:02` by default).
+- BLE discovery works both ways, through the host iPhone/iPad's
+  CoreBluetooth:
+  - Guest scanning finds nearby BLE devices (they show up in the
+    guest's Bluetooth settings / AirDrop discovery list as nearby
+    devices -- see the caveat on addresses below).
+  - Guest advertising makes the guest discoverable to nearby Apple
+    devices.
+- `HV_NO_BT=1` (in `henge-env.txt`) removes the controller entirely,
+  as if it were unplugged, for debugging.
+- The HCI core is tested without a Mac: `make test-bt-hci`.
+
+## Why a CSR8510, not a Broadcom
+
+Three reasons, all about what macOS actually does on Apple Silicon:
+
+1. **No firmware download.** Broadcom dongles (`0x0a5c:*`) need a vendor
+   firmware patch (PatchRAM) before the stack will use them, and macOS
+   ships no firmware for a dongle it has never seen. CSR chips come up
+   with firmware in ROM, so a virtual one can too.
+2. **bluetoothd adopts it.** Since macOS 12 the kernel no longer matches
+   USB Bluetooth dongles by ID. On macOS 26, `bluetoothd` walks
+   `IOUSBHostDevice` in user space and accepts vendor `0x0a5c` (any
+   product), `0x0a12` (any product) and one Realtek ASUS product, when
+   the device class is `0xE0`/`0xEF`/`0xFF` and its Bluetooth interfaces
+   open. The CSR8510's descriptors are written to pass exactly that
+   check.
+3. **Classic features are not claimed.** The radio underneath is
+   CoreBluetooth, which is BLE-only, so the controller advertises no
+   classic optional features. Claiming SCO audio or classic HID would
+   be a promise the transport cannot keep.
+
+## What does not work yet, and why
+
+### BLE connections
+
+iOS never exposes a BLE peripheral's real BD_ADDR to an app. The
+addresses the guest sees for discovered devices are therefore
+synthetic -- `0x02` plus five bytes hashed from the peripheral's
+CoreBluetooth identifier, stable for the session -- and a guest LE
+Create Connection cannot be mapped back to a `CBPeripheral`. The HCI
+core answers such a connection with a failed Connection Complete
+(Page Timeout) instead of pretending to connect. A real connection
+needs a transport that can resolve the guest's address to a host
+peripheral, which CoreBluetooth does not offer; the likely route is
+matching on advertisement contents (local name + service UUIDs +
+manufacturer data) at scan time, which is fragile and is Phase 2 work,
+not a one-line fix.
+
+### Classic Bluetooth
+
+Audio (A2DP/HFP), classic HID, and classic file transfer need a
+classic transport. CoreBluetooth has none. There is no supported iOS
+API that gives an app raw Bluetooth HCI or L2CAP to the host radio.
+
+### Native AirDrop -- the hard limit
+
+AirDrop is two radios, not one:
+
+1. **Discovery over Bluetooth LE** -- this branch provides it.
+2. **Transfer over AWDL** (Apple Wireless Direct Link), a proprietary
+   peer-to-peer Wi-Fi mode. The two devices build their own Wi-Fi
+   bridge for the transfer and tear it down afterwards. AirDrop needs
+   Wi-Fi switched on even though it never touches a router.
+
+The guest has no Wi-Fi interface at all -- its network is a virtio
+Ethernet device -- and even a virtual Wi-Fi device would not help:
+AWDL needs raw 802.11 frames and channel control, which iOS does not
+expose to apps, and Henge cannot present an AWDL interface to the
+guest without it. The same wall stops every other macOS VM on iOS:
+Virtualization.framework guests and UTM/QEMU macOS guests have no
+Bluetooth or AirDrop either, for the same reason.
+
+Third-party Bluetooth dongles do not fix this on real Macs either:
+Continuity features (Handoff, AirDrop, Universal Clipboard) require
+genuine Apple Bluetooth/Wi-Fi hardware, even when a dongle gives a Mac
+working Bluetooth pairing and audio.
+
+So: **native AirDrop to/from the guest Mac is not achievable on stock
+iOS in this architecture.** Anyone claiming otherwise is selling a
+different feature under AirDrop's name. What *is* achievable, and what
+this branch keeps as the working path, is in the next section.
+
+## The fallback that works today: Henge Share
+
+Henge already moves files between the guest and the host without
+AirDrop: the shared folder (`~/Henge` on the Mac, Files > Henge >
+Shared on the device) and the clipboard, served over the guest's
+network by `host/share.c` and installed by `tools/henge-agent.m`.
+To send a file to the guest Mac, put it in the shared folder on the
+device (or share it to Henge from another app); to send one back, put
+it in `~/Henge` on the Mac. That covers the actual job -- "get this
+file onto / off the Mac" -- without pretending the AirDrop sheet is
+involved.
+
+A future Phase 2 could add an AirDrop-*compatible* transfer (the
+open-source AirDrop protocol over the local network, mDNS + TLS,
+as in OpenDrop) as a guest LaunchAgent paired with a Henge share
+extension -- files would move phone-to-Mac over the local network,
+but the macOS AirDrop UI itself would still not be the transport.
+That is a separate project, not a device fix.
+
+## How it is built
+
+```
+guest bluetoothd / IOBluetooth
+  |  USB: HCI commands (control EP), events (interrupt IN), ACL (bulk)
+  v
+devices/xhci.c          port 3, CSR8510 descriptors (0x0a12:0x0001)
+  |
+  v
+devices/bt_hci.c        HCI state machine, event/ACL queues
+  |  HvBtTransport (advertise/scan callbacks; connect is NULL in Phase 1)
+  v
+ios/Henge/Native/henge-bt.m   CoreBluetooth bridge (app target only)
+  |  CBCentralManager scan -> LE Advertising Reports
+  |  CBPeripheralManager advertise <- guest LE advertising data
+  v
+this iPhone/iPad's Bluetooth radio
+```
+
+- `devices/bt_hci.h` / `bt_hci.c`: the HCI core. Pure C11, no machine
+  or iOS dependency. Handles Reset, Read Local Version / BD_ADDR /
+  Buffer Size / Supported Commands / Features, the LE command set
+  (event mask, buffer size, features, advertising data/scan response,
+  advertise/scan enable, create connection, white list, supported
+  states), and ACL out (payload dropped in Phase 1, but Number of
+  Completed Packets is still queued so the guest's ACL queue cannot
+  stall). Unknown commands answer Unknown HCI Command, the correct
+  HCI reply.
+- `devices/xhci.{c,h}`: port 3 and the third device. HCI commands
+  arrive as class requests on the control endpoint and are picked up
+  in the DATA stage; HCI events go out on the interrupt endpoint
+  (DCI 3), ACL in/out on the bulk endpoints (DCI 5 in, DCI 4 out).
+  The `HvBtHci *bt` pointer sits before `usbcmd` in the struct, so
+  the snapshot ranges never save it; a snapshot restore resets the
+  controller (`host/snapshot.c`) and the guest's bluetoothd
+  re-initialises it.
+- `host/vm.c`: `mac_bt0` (`02:48:56:4d:00:02`) and `mac_wifi0`
+  (`...:03`) join `mac_en0` (`...:01`) under one
+  locally-administered prefix.
+- `ios/Henge/Native/henge-bt.{h,m}`: the bridge. Created on first
+  attach (after a successful boot/resume, from
+  `HengeBluetoothBridge.attachIfEnabled()` in SessionView); the
+  managers are created on the main queue, and transport callbacks hop
+  there from the guest CPU thread.
+- `ios/Henge/Bluetooth/HengeBluetoothBridge.swift`: the Settings
+  toggle (`henge.bluetooth.enabled`, on by default) and the attach
+  call.
+- `ios/Henge/Info.plist`: `NSBluetoothAlwaysUsageDescription` /
+  `NSBluetoothPeripheralUsageDescription` -- without these, iOS
+  refuses to create the managers at all. The first attach is when
+  the permission prompt appears.
+- `ios/project.yml`: links CoreBluetooth.
+
+## Verifying it
+
+On a Mac (this repo's normal build):
+
+```
+make test-bt-hci        # HCI core: bring-up, LE advertise/scan, ACL
+make test               # full suite, now including test_bt_hci
+```
+
+On a phone, after sideloading a build from this branch:
+
+1. Start a Mac (Golden Gate / macOS 27 works; the controller is
+   version-independent). Bluetooth should appear in System Settings,
+   on, with no "No Bluetooth hardware" error.
+2. Open Bluetooth settings on the guest and on a nearby iPhone: the
+   guest should list nearby BLE devices, and the nearby iPhone's
+   Bluetooth screen should see an unnamed/CSR device advertising
+   (the guest's address is the synthetic one; it will not show the
+   Mac's name, because the name comes from the advertising packet
+   the guest builds).
+3. `HV_XHCI_LOG=1` in `henge-env.txt` logs the guest's USB control
+   requests, including the Bluetooth ones, to `henge.log`.
+4. AirDrop: open Finder > AirDrop on the guest. It will show the
+   AirDrop window, but the guest will not appear as an AirDrop target
+   on other devices, and no other device will appear as a target in
+   it -- that is the AWDL limit above, not a bug in this branch.
+   Use the shared Henge folder for the file itself.
+
+## Open questions (for the next person)
+
+- Can advertisement-content matching (name + service UUIDs +
+  manufacturer data, captured at scan time) map a guest LE Create
+  Connection to a `CBPeripheral` reliably enough to ship? That is
+  the whole of Phase 2 BLE connections.
+- Does macOS 27's bluetoothd accept the CSR8510 on a VirtualMac2,1
+  guest exactly as macOS 26.4.1's did, or does Golden Gate add a
+  model/identity check (the guest reports as a virtual Mac)? The
+  bring-up path is testable on a phone with `HV_XHCI_LOG=1`; if
+  bluetoothd ignores the dongle, its log (`log show --predicate
+  'process == "bluetoothd"'`) will say why, and the VID/PID or
+  class in `devices/xhci.c` is the place to adjust -- not the HCI
+  core.
+- Is there a supported iOS API, in any entitlement, that exposes
+  AWDL or raw 802.11 to an app? As of iOS 27 there is none public;
+  if one appears (e.g. for a specific entitlement), the AirDrop
+  half becomes a virtual Wi-Fi + AWDL device, a project on the
+  scale of this whole branch again.

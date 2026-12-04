@@ -577,6 +577,10 @@ static int load_devices(R *r, HvVmapple *b, void **display, uint64_t *display_le
             r_section(r, XHCI, (uint8_t *)x + offsetof(HvXhci, usbcmd), offsetof(HvXhci, mu) - offsetof(HvXhci, usbcmd)) ||
             r_section(r, XHCI, (uint8_t *)x + offsetof(HvXhci, reports), sizeof(HvXhci) - offsetof(HvXhci, reports)))
             return -1;
+        /* Bluetooth state is not snapshotted (the controller pointer lives
+           before usbcmd, outside the saved ranges, on purpose): reset it,
+           and let the guest's bluetoothd re-initialise it on resume. */
+        if (x->bt) hv_bt_hci_reset(x->bt);
     }
     void *blob;
     uint64_t len;

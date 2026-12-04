@@ -52,6 +52,7 @@ Then a Henge folder in the Mac's home folder is the same folder as Files › Hen
 
 ## Known limits
 
+- Bluetooth: the Mac sees a virtual CSR8510 controller and can discover nearby BLE devices (Settings > Bluetooth in the app, on by default). BLE connections and classic Bluetooth don't work yet, and AirDrop doesn't either -- it needs Apple's peer-to-peer Wi-Fi (AWDL), which iOS doesn't expose to apps. Files move through the shared Henge folder instead. See [docs/bluetooth-airdrop.md](docs/bluetooth-airdrop.md).
 - Signing in to an Apple Account inside macOS fails with a verification error.
 - Graphics are tested on macOS's own apps, Chrome, Firefox, VS Code and Discord. Other apps may draw wrongly.
 - On macOS Sonoma, switching to a dynamic wallpaper (such as Sonoma) can stop the screen updating; opening any app brings it back. On Ventura, the Calendar icon in the Dock is missing its date.

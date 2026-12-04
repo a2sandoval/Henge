@@ -126,16 +126,42 @@ static const uint8_t tp_config_desc[34] = {
 
 static const char *const tp_strings[] = {NULL, "Apple Inc.", "Magic Trackpad 2", "HengeVM"};
 
+/* Port 3: a CSR8510 A10 Bluetooth dongle (vendor 0x0a12, product 0x0001).
+   USB class 0xe0 (wireless controller), subclass 0x01 (RF), protocol
+   0x01 (Bluetooth): the class macOS 26's bluetoothd looks for when it
+   walks IOUSBHostDevice for a dongle to adopt. HCI commands travel on
+   the control endpoint (class request 0x00), HCI events on the interrupt
+   IN endpoint, ACL data on the bulk endpoints. No HID, no report
+   descriptor: a Bluetooth device has none. See devices/bt_hci.h for why
+   this chip, and docs/bluetooth-airdrop.md for what it can and cannot do. */
+static const uint8_t bt_device_desc[18] = {
+    18, 1, 0x00, 0x02, 0xe0, 0x01, 0x01, 64, /* USB 2.0, wireless/RF/Bluetooth, EP0 64 bytes */
+    0x12, 0x0a, 0x01, 0x00,         /* vendor CSR 0x0a12, product 0x0001 */
+    0x91, 0x88, 1, 2, 3, 1,         /* bcdDevice 88.91, strings 1-3, one configuration */
+};
+
+static const uint8_t bt_config_desc[39] = {
+    9, 2, 39, 0, 1, 1, 0, 0x80, 50,           /* one interface, bus-powered, 100 mA */
+    9, 4, 0, 0, 3, 0xe0, 0x01, 0x01, 0,       /* interface 0: 3 endpoints, wireless/RF/Bluetooth */
+    7, 5, 0x81, 3, 16, 0, 1,                  /* EP1 IN, interrupt, 16 bytes, every 1 ms: HCI events */
+    7, 5, 0x02, 2, 64, 0, 0,                  /* EP2 OUT, bulk, 64 bytes: ACL out */
+    7, 5, 0x82, 2, 64, 0, 0,                  /* EP2 IN, bulk, 64 bytes: ACL in */
+};
+
+static const char *const bt_strings[] = {NULL, "Cambridge Silicon Radio", "CSR8510 A10", "HengeBT"};
+
 struct HvXhciDev {
     const char *const *strings;
     const uint8_t *device_desc;
     const uint8_t *config_desc;
+    unsigned config_len;
     const uint8_t *report_desc;
     unsigned report_desc_len;
 };
 static const struct HvXhciDev devs[HV_XHCI_DEVICES] = {
-    {kbd_strings, kbd_device_desc, kbd_config_desc, kbd_report_desc, sizeof kbd_report_desc},
-    {tp_strings, tp_device_desc, tp_config_desc, tp_report_desc, sizeof tp_report_desc},
+    {kbd_strings, kbd_device_desc, kbd_config_desc, sizeof kbd_config_desc, kbd_report_desc, sizeof kbd_report_desc},
+    {tp_strings, tp_device_desc, tp_config_desc, sizeof tp_config_desc, tp_report_desc, sizeof tp_report_desc},
+    {bt_strings, bt_device_desc, bt_config_desc, sizeof bt_config_desc, NULL, 0},
 };
 
 static int xlog(void) {
@@ -316,9 +342,75 @@ static void tp_select(HvXhci *x, int reg) {
     x->tp_f1_len = 5;
 }
 
+/* Answer a SETUP on endpoint 0 for the Bluetooth device. It has no HID
+   face, so none of the HID requests below apply to it. The one request
+   that matters is the Bluetooth class request (type 0x20, request 0x00):
+   an HCI command, whose packet arrives in the DATA stage that follows;
+   run_ep0 picks it up there. Returns the reply length, or -1 to stall. */
+static int bt_control(HvXhci *x, int slot, const uint8_t setup[8], uint8_t *out, int max) {
+    (void)slot;
+    const struct HvXhciDev *d = &devs[2];
+    uint8_t type = setup[0], req = setup[1];
+    uint16_t value = (uint16_t)(setup[2] | setup[3] << 8);
+    uint16_t wlen = (uint16_t)(setup[6] | setup[7] << 8);
+    const uint8_t *src = NULL;
+    int len = 0;
+    uint8_t tmp[128];
+    if (type == 0x80 && req == 6) { /* GET_DESCRIPTOR */
+        uint8_t dt = value >> 8, idx = value & 0xff;
+        if (dt == 1) src = d->device_desc, len = 18;
+        else if (dt == 2) src = d->config_desc, len = (int)d->config_len;
+        else if (dt == 3) {
+            if (idx == 0) {
+                tmp[0] = 4, tmp[1] = 3, tmp[2] = 0x09, tmp[3] = 0x04;
+                src = tmp, len = 4;
+            } else if (idx < 4) {
+                const char *s = d->strings[idx];
+                int n = (int)strlen(s);
+                tmp[0] = (uint8_t)(2 + 2 * n), tmp[1] = 3;
+                for (int i = 0; i < n; i++) tmp[2 + 2 * i] = (uint8_t)s[i], tmp[3 + 2 * i] = 0;
+                src = tmp, len = 2 + 2 * n;
+            } else
+                return -1;
+        } else
+            return -1;
+    } else if (type == 0x80 && req == 0) { /* GET_STATUS */
+        tmp[0] = 0, tmp[1] = 0;
+        src = tmp, len = 2;
+    } else if ((type == 0x81 || type == 0x82) && req == 0) {
+        tmp[0] = 0, tmp[1] = 0;
+        src = tmp, len = 2;
+    } else if (type == 0x80 && req == 8) { /* GET_CONFIGURATION */
+        tmp[0] = (uint8_t)x->slots[slot].configured;
+        src = tmp, len = 1;
+    } else if (type == 0x00 && req == 9) { /* SET_CONFIGURATION */
+        x->slots[slot].configured = value & 0xff;
+        return 0;
+    } else if (type == 0x81 && req == 10) { /* GET_INTERFACE */
+        tmp[0] = 0;
+        src = tmp, len = 1;
+    } else if (type == 0x20 && req == 0) { /* HCI command: the packet follows in DATA */
+        x->bt_cmd_pending = 1;
+        x->bt_cmd_len = wlen;
+        return 0;
+    } else if ((type & 0x60) == 0x20 || (type == 0x00 && (req == 1 || req == 3)) ||
+               (type == 0x01 && req == 11)) {
+        /* Other class/vendor requests: accept, don't stall the handshake. */
+        return 0;
+    } else {
+        if (x->m->log) fprintf(stderr, "hengevm: xhci: bt: unhandled request %02x %02x value %04x (slot %d)\n",
+                               type, req, value, slot);
+        return -1;
+    }
+    if (len > max) len = max;
+    memcpy(out, src, (size_t)len);
+    return len;
+}
+
 /* Answer a SETUP on endpoint 0. Returns the reply length (data to send for IN
    requests), or -1 to stall. */
 static int control(HvXhci *x, int slot, const uint8_t setup[8], uint8_t *out, int max) {
+    if (x->slots[slot].dev == 2) return bt_control(x, slot, setup, out, max);
     const struct HvXhciDev *d = &devs[x->slots[slot].dev];
     uint8_t type = setup[0], req = setup[1];
     uint16_t value = (uint16_t)(setup[2] | setup[3] << 8);
@@ -337,7 +429,7 @@ static int control(HvXhci *x, int slot, const uint8_t setup[8], uint8_t *out, in
     if (type == 0x80 && req == 6) { /* GET_DESCRIPTOR (device) */
         uint8_t dt = value >> 8, idx = value & 0xff;
         if (dt == 1) src = d->device_desc, len = 18;
-        else if (dt == 2) src = d->config_desc, len = 34;
+        else if (dt == 2) src = d->config_desc, len = (int)d->config_len;
         else if (dt == 3) {
             if (idx == 0) {
                 tmp[0] = 4, tmp[1] = 3, tmp[2] = 0x09, tmp[3] = 0x04; /* English (US) */
@@ -457,7 +549,16 @@ static void run_ep0(HvXhci *x, int slot) {
                 if (n) wr(x, buf, reply, n);
             } else {
                 n = want; /* SET_REPORT and friends: take the data and ignore it */
-                if (x->slots[slot].dev == 1 && want >= 2) {
+                if (x->slots[slot].dev == 2 && x->bt_cmd_pending) {
+                    /* An HCI command on the control endpoint: the packet
+                       is the DATA stage that follows the SETUP. */
+                    uint8_t pkt[259];
+                    uint32_t nread = want < sizeof pkt ? want : (uint32_t)sizeof pkt;
+                    if (x->bt_cmd_len && nread > x->bt_cmd_len) nread = x->bt_cmd_len;
+                    rd(x, buf, pkt, nread);
+                    x->bt_cmd_pending = 0;
+                    if (x->bt) hv_bt_hci_command(x->bt, pkt, nread);
+                } else if (x->slots[slot].dev == 1 && want >= 2) {
                     uint8_t data[2];
                     rd(x, buf, data, 2); /* the data lives in guest memory, at the TRB's pointer */
                     if (data[0] == 0x02 && (data[1] & 1)) {
@@ -484,9 +585,76 @@ static void run_ep0(HvXhci *x, int slot) {
     }
 }
 
+/* Give the Bluetooth controller's queued packets to its posted IN
+   transfers: HCI events on the interrupt endpoint (DCI 3, EP1 IN) and
+   ACL packets on the bulk endpoint (DCI 5, EP2 IN). The guest's driver
+   posts buffers big enough for one whole event / ACL packet, as it does
+   for the trackpad's reports; a packet longer than the posted buffer is
+   truncated and logged, never written past the buffer. */
+static void bt_run_ep_in(HvXhci *x, int slot) {
+    struct HvXhciSlot *s = &x->slots[slot];
+    if (!x->bt) return;
+    static const int dcis[2] = {3, 5};
+    for (int k = 0; k < 2; k++) {
+        int dci = dcis[k];
+        if (!s->ep_running[dci]) continue;
+        HvXhciRing *r = &s->ep[dci];
+        uint32_t trb[4];
+        uint64_t at;
+        uint8_t pkt[HV_BT_ACL_MAX];
+        while (ring_peek(x, r, trb, &at)) {
+            int type = (trb[3] >> 10) & 0x3f;
+            if (type != TRB_NORMAL) { ring_advance(r); continue; }
+            int len = dci == 3 ? hv_bt_hci_poll_event(x->bt, pkt, sizeof pkt)
+                               : hv_bt_hci_poll_acl(x->bt, pkt, sizeof pkt);
+            if (len <= 0) break;
+            ring_advance(r);
+            uint64_t buf = (uint64_t)trb[1] << 32 | trb[0];
+            uint32_t want = trb[2] & 0x1ffff;
+            uint32_t n = (uint32_t)len < want ? (uint32_t)len : want;
+            if ((uint32_t)len > want && x->m->log)
+                fprintf(stderr, "hengevm: xhci: bt: %s packet %d bytes truncated to %u\n",
+                        dci == 3 ? "event" : "ACL", len, want);
+            wr(x, buf, pkt, n);
+            transfer_event(x, at, n < want ? CC_SHORT_PACKET : CC_SUCCESS, want - n, slot, dci);
+        }
+    }
+}
+
+/* The Bluetooth controller's bulk OUT endpoint (DCI 4, EP2 OUT): ACL
+   data from the guest. */
+static void run_ep_out(HvXhci *x, int slot, int dci) {
+    struct HvXhciSlot *s = &x->slots[slot];
+    if (s->dev != 2 || !x->bt) return; /* the HID devices have no OUT endpoint */
+    if (!s->ep_running[dci]) return;
+    HvXhciRing *r = &s->ep[dci];
+    uint32_t trb[4];
+    uint64_t at;
+    uint8_t pkt[HV_BT_ACL_MAX];
+    pthread_mutex_lock(&x->mu);
+    while (ring_peek(x, r, trb, &at)) {
+        int type = (trb[3] >> 10) & 0x3f;
+        ring_advance(r);
+        if (type != TRB_NORMAL) continue;
+        uint64_t buf = (uint64_t)trb[1] << 32 | trb[0];
+        uint32_t want = trb[2] & 0x1ffff;
+        uint32_t n = want < sizeof pkt ? want : (uint32_t)sizeof pkt;
+        if (n) rd(x, buf, pkt, n);
+        if (dci == 4) hv_bt_hci_acl_out(x->bt, pkt, n);
+        transfer_event(x, at, CC_SUCCESS, 0, slot, dci);
+    }
+    pthread_mutex_unlock(&x->mu);
+}
+
 /* Give the device's waiting reports to the interrupt IN endpoint's posted transfers. */
 static void run_ep_in(HvXhci *x, int slot) {
     struct HvXhciSlot *s = &x->slots[slot];
+    if (s->dev == 2) {
+        pthread_mutex_lock(&x->mu);
+        bt_run_ep_in(x, slot);
+        pthread_mutex_unlock(&x->mu);
+        return;
+    }
     int dci = -1;
     for (int d = 2; d < HV_XHCI_EPS; d++) if (s->ep_running[d]) { dci = d; break; }
     if (s->dev < 0 || dci < 0) return;
@@ -558,6 +726,7 @@ static int address_device(HvXhci *x, int slot, uint64_t input, int bsr) {
     int port = slot_ctx[6]; /* root hub port number, dword 1 bits 23:16 */
     int dev = port - 1;
     if (dev < 0 || dev >= HV_XHCI_DEVICES) return CC_TRB_ERROR;
+    if (dev == 2 && !x->bt) return CC_TRB_ERROR; /* HV_NO_BT=1: no port 3 */
     x->slots[slot].dev = dev;
     uint32_t dw3 = (uint32_t)(bsr ? 1 : 2) << 27 | (uint32_t)(bsr ? 0 : slot); /* default or addressed; address = slot */
     memcpy(slot_ctx + 12, &dw3, 4);
@@ -701,10 +870,12 @@ static void run_commands(HvXhci *x) {
 /* ---- ports ---- */
 
 /* Port 1 is the full-speed keyboard; port 2 is the high-speed trackpad, as the real
-   Magic Trackpad 2 is. */
+   Magic Trackpad 2 is; port 3 is the full-speed Bluetooth dongle, as the real
+   CSR8510 is. With HV_NO_BT=1 only ports 1 and 2 are connected. */
 static void port_connect(HvXhci *x) {
-    for (int p = 0; p < HV_XHCI_PORTS; p++) {
-        x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
+    int ports = x->bt ? HV_XHCI_PORTS : HV_XHCI_PORTS - 1;
+    for (int p = 0; p < ports; p++) {
+        x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p == 1 ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
         port_event(x, p);
     }
 }
@@ -760,8 +931,11 @@ static void reset(HvXhci *x) {
     x->tp_db = 0;
     x->tp_multi_logs = 0;
     x->tp_f1_len = 0;
+    x->bt_cmd_pending = 0;
+    x->bt_cmd_len = 0;
+    if (x->bt) hv_bt_hci_reset(x->bt);
     for (int p = 0; p < HV_XHCI_PORTS; p++)
-        x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
+        x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p == 1 ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
     update_irq(x);
 }
 
@@ -926,6 +1100,7 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned s
             if (state != 1) set_ep_state(x, slot, dci, 1);
             x->slots[slot].ep_running[dci] = 1;
             if (dci == 1) run_ep0(x, slot);
+            else if ((dci & 1) == 0) run_ep_out(x, slot, dci); /* even DCI: OUT endpoint */
             else run_ep_in(x, slot);
         }
     }
@@ -1118,9 +1293,15 @@ void hv_xhci_poll(HvXhci *x) {
         if (x->slots[slot].dev >= 0) run_ep_in(x, slot);
 }
 
-HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus) {
+HvBtHci *hv_xhci_bt(HvXhci *x) {
+    return x ? x->bt : NULL;
+}
+
+HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus, const uint8_t bd_addr[6]) {
     HvXhci *x = calloc(1, sizeof *x);
     x->m = m;
+    /* HV_NO_BT=1: no Bluetooth device at all, as if it were unplugged. */
+    if (!getenv("HV_NO_BT")) x->bt = hv_bt_hci_create(bd_addr);
     pthread_mutex_init(&x->mu, NULL);
     /* QEMU's xHCI IDs. Class 0x0c0330 with revision 0: macOS's IOPCIClassMatch compares all 32 bits. */
     hv_pci_init(&x->pci, 0x1b36, 0x000d, 0x0c033000, 0x1af4, 0x1100);
@@ -1131,6 +1312,7 @@ HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus) {
     x->pci.config[0x60] = 0x30; /* SBRN: USB 3.0 controller */
     x->pci.config[0x61] = 0x20; /* FLADJ default */
     if (hv_pcie_attach(bus, &x->pci) < 0) {
+        hv_bt_hci_destroy(x->bt);
         free(x);
         return NULL;
     }

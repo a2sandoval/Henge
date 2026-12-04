@@ -634,6 +634,7 @@ struct SessionView: View {
             error = String(cString: buffer)
             return
         }
+        HengeBluetoothBridge.attachIfEnabled()
         bootRAM = ram
         started = Date()
         var used = mac

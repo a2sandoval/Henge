@@ -91,6 +91,8 @@ targets:
           - "-framework"
           - "AVFAudio"
           - "-framework"
+          - "CoreBluetooth"
+          - "-framework"
           - "CoreFoundation"
           - "-framework"
           - "QuartzCore"

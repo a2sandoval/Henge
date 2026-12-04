@@ -3,18 +3,22 @@
 
 #include <pthread.h>
 
+#include "bt_hci.h"
 #include "pcie.h"
 
 /* An xHCI USB host controller (xHCI 1.0, one interrupter, 32-byte contexts,
-   INTx) with two USB HID devices: a boot keyboard on port 1 and a Magic
-   Trackpad 2 on port 2: what Virtualization.framework gives a macOS guest as
-   its "Virtual USB Keyboard", plus Apple's multitouch pad, so the guest's
-   own gesture engine sees a real trackpad. Changes come from the host UI on
-   any thread (hv_xhci_key, hv_xhci_touch); the CPU thread delivers them
-   (hv_xhci_poll). */
+   INTx) with three USB devices: a boot keyboard on port 1, a Magic
+   Trackpad 2 on port 2, and a CSR8510 Bluetooth controller on port 3:
+   what Virtualization.framework gives a macOS guest as its "Virtual USB
+   Keyboard", plus Apple's multitouch pad, so the guest's own gesture
+   engine sees a real trackpad, plus the Bluetooth radio the guest needs
+   for Bluetooth settings and BLE discovery (see devices/bt_hci.h and
+   docs/bluetooth-airdrop.md; HV_NO_BT=1 removes port 3). Changes come
+   from the host UI on any thread (hv_xhci_key, hv_xhci_touch); the CPU
+   thread delivers them (hv_xhci_poll). */
 #define HV_XHCI_SLOTS 8
-#define HV_XHCI_PORTS 2
-#define HV_XHCI_DEVICES 2
+#define HV_XHCI_PORTS 3
+#define HV_XHCI_DEVICES 3
 #define HV_XHCI_INTRS 4
 #define HV_XHCI_EPS 32 /* device context index 1..31 */
 #define HV_XHCI_REPORTS 256
@@ -35,6 +39,11 @@ typedef struct HvXhciRing {
 typedef struct HvXhci {
     HvPciDev pci;
     HvMachine *m;
+    /* The Bluetooth controller, if any. Kept before `usbcmd` on purpose:
+       the snapshot ranges start at usbcmd and at reports, so this pointer
+       is never saved or restored -- a snapshot restore resets the
+       controller instead of resurrecting a stale host pointer. */
+    HvBtHci *bt;
     /* operational */
     uint32_t usbcmd, usbsts, dnctrl, config;
     uint64_t dcbaap;
@@ -83,9 +92,18 @@ typedef struct HvXhci {
     uint32_t tp_multi_logs; /* multi-finger deliveries logged, capped */
     uint8_t tp_f1[8];   /* feature report 1: the header for the selected sensor register */
     int tp_f1_len;
+    /* Bluetooth: an HCI command arriving on the control endpoint.
+       The SETUP stage sets bt_cmd_pending and its length; the DATA stage
+       reads the packet out of guest memory and hands it to the HCI core. */
+    uint8_t bt_cmd[259];
+    int bt_cmd_pending;
+    uint16_t bt_cmd_len;
 } HvXhci;
 
-HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus);
+HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus, const uint8_t bd_addr[6]);
+/* The Bluetooth controller on this bus, or NULL with HV_NO_BT=1. The
+   host (Swift CoreBluetooth bridge) sets its transport on this. */
+HvBtHci *hv_xhci_bt(HvXhci *x);
 /* Any thread: a key went down or up (HID usage page 7 usage, e.g. 4 = A; 0xe0-0xe7 are modifiers). */
 void hv_xhci_key(HvXhci *x, uint8_t usage, int down);
 /* The same, by Linux input key code (what the host UI produces). */
