@@ -133,7 +133,9 @@ struct SettingsView: View {
                 .listRowBackground(Desk.card)
                 Section("Bluetooth") {
                     Toggle("Bluetooth in the Mac", isOn: $bluetoothEnabled)
-                    Text("The Mac sees a Bluetooth controller, so Bluetooth appears in its Settings and it can discover nearby BLE devices -- and nearby devices can discover it. BLE connections and classic Bluetooth don't work yet, and neither does AirDrop: that needs Apple's peer-to-peer Wi-Fi (AWDL), which iOS doesn't expose to apps. Files still move through the shared Henge folder. Applies the next time a Mac starts; turning it on asks for Bluetooth permission.")
+                    Text(HengeBluetoothBridge.status)
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Text("The Mac sees a Bluetooth controller, so Bluetooth appears in its Settings and it can discover nearby BLE devices -- and nearby devices can see the Mac's name and service UUIDs. BLE connections and classic Bluetooth don't work yet, and neither does AirDrop: that needs Apple's peer-to-peer Wi-Fi (AWDL), which iOS doesn't expose to apps. Files still move through the shared Henge folder. Applies the next time a Mac starts; turning it on asks for Bluetooth permission.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)

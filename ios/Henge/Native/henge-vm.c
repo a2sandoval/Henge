@@ -31,6 +31,20 @@ static pthread_rwlock_t api_lock = PTHREAD_RWLOCK_INITIALIZER;
 static _Atomic uint64_t generation;
 static int installer_session;
 static uint64_t stopped_blocks, stopped_tx, stopped_rx;
+
+/* The Bluetooth bridge lives in the iOS app target only (henge-bt.m);
+   the Mac command-line tool links this file without it. A weak
+   reference lets the app stop the host radio before the board -- and
+   the HCI core the bridge points at -- is freed, while the Mac build
+   simply skips the call. Every hv_vm_destroy() below goes through
+   destroy_vm() so no path can free the core under a live bridge: a
+   discovery arriving afterwards would call hv_bt_hci_le_report() on
+   freed memory. */
+__attribute__((weak)) void henge_bt_detach(void);
+static void destroy_vm(void) {
+    if (henge_bt_detach) henge_bt_detach();
+    hv_vm_destroy();
+}
 static const char *exit_description(void);
 static int lock_running(void);
 /* A Mac app ran through the translation layer in this launch (henge-tl.c): it may have remapped part of the JIT region. */
@@ -62,7 +76,7 @@ static void on_exit(int reason) {
     stopped_rx = hv_net_rx_frames;
     /* The restore stack owns separate USB workers for the installer session.
        Normal guest sessions release everything before another boot is allowed. */
-    if (!installer_session) hv_vm_destroy();
+    if (!installer_session) destroy_vm();
     state = 2;
     fprintf(stderr, "henge: the machine stopped (%s, halt reason %d); CPU threads ended, disks flushed%s\n",
             exit_description(), halt, installer_session ? "" : ", machine released");
@@ -88,7 +102,7 @@ static int begin_start(char *err, size_t errlen) {
 }
 
 static int failed_start(void) {
-    if (!installer_session) hv_vm_destroy();
+    if (!installer_session) destroy_vm();
     state = installer_session ? 2 : 0;
     pthread_rwlock_unlock(&api_lock);
     return -1;
@@ -177,7 +191,7 @@ int henge_vm_continue(void) {
     int r = hv_vm_continue();
     if (r != 0) {
         /* No threads for its CPUs: it cannot run on. Release it, as a stop would. */
-        hv_vm_destroy();
+        destroy_vm();
         exit_outcome = HENGE_VM_OUTCOME_ERROR;
         state = 2;
     }
@@ -307,7 +321,7 @@ void henge_vm_stop(void) {
     if (state == 4) { /* paused: its CPU threads have ended already, so nothing calls on_exit */
         pthread_rwlock_wrlock(&api_lock);
         if (state == 4) {
-            hv_vm_destroy();
+            destroy_vm();
             exit_reason = HV_EXIT_HALT;
             exit_outcome = HENGE_VM_OUTCOME_HOST_STOP;
             state = 2;

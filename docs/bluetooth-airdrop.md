@@ -16,9 +16,36 @@ half (native AirDrop) is not a matter of adding one more device.
   CoreBluetooth:
   - Guest scanning finds nearby BLE devices (they show up in the
     guest's Bluetooth settings / AirDrop discovery list as nearby
-    devices -- see the caveat on addresses below).
+    devices -- see the caveat on addresses below). Reports are rate
+    limited to one per device per second, so a busy room cannot flood
+    the controller's 64-slot event queue.
   - Guest advertising makes the guest discoverable to nearby Apple
-    devices.
+    devices -- as its name and service UUIDs, which is all iOS lets
+    an app advertise. The guest's manufacturer data does not go out
+    (`CBPeripheralManager` drops that key silently), so the bridge
+    does not send it.
+- The controller answers the guest's full init sequence: Set Event
+  Mask, Host Buffer Size, Set Event Filter, Read Local Extended
+  Features, Read/Write LE Host Supported, Set Event Mask Page 2, and
+  the rest of the bring-up set. Read Local Supported Commands returns
+  a bitmap of exactly the commands the core implements -- positions
+  from the spec's table, cross-checked against a btmon dump of a real
+  CSR8510. (The earlier all-ones bitmap claimed commands the core
+  then answered with Unknown HCI Command, which can read as the
+  controller being rejected.)
+- The bridge detaches before the VM is freed, on every shutdown path
+  (a weak reference from `henge-vm.c`, so the Mac test tool, which
+  has no bridge, is unaffected). Attaching always (re)sets the
+  transport, so a second session cannot inherit a stale one.
+- A snapshot restore replugs the dongle: the port drops, the guest
+  acknowledges the disconnect, and the dongle comes back and is
+  re-enumerated from scratch, re-syncing the guest's bluetoothd with
+  the reset controller and the host radio. A snapshot taken with the
+  dongle present cannot be restored with `HV_NO_BT=1` (and vice
+  versa) -- the flag is mixed into the snapshot fingerprint.
+- Settings shows a one-line Bluetooth status (off / permission
+  denied / on), so a silent failure is visible instead of a toggle
+  that does nothing.
 - `HV_NO_BT=1` (in `henge-env.txt`) removes the controller entirely,
   as if it were unplugged, for debugging.
 - The HCI core is tested without a Mac: `make test-bt-hci`.
@@ -50,15 +77,22 @@ Three reasons, all about what macOS actually does on Apple Silicon:
 iOS never exposes a BLE peripheral's real BD_ADDR to an app. The
 addresses the guest sees for discovered devices are therefore
 synthetic -- `0x02` plus five bytes hashed from the peripheral's
-CoreBluetooth identifier, stable for the session -- and a guest LE
-Create Connection cannot be mapped back to a `CBPeripheral`. The HCI
-core answers such a connection with a failed Connection Complete
-(Page Timeout) instead of pretending to connect. A real connection
-needs a transport that can resolve the guest's address to a host
-peripheral, which CoreBluetooth does not offer; the likely route is
-matching on advertisement contents (local name + service UUIDs +
-manufacturer data) at scan time, which is fragile and is Phase 2 work,
-not a one-line fix.
+CoreBluetooth identifier, stable for the session. The mapping back
+is *not* the blocker it was first thought to be: discovery hands the
+bridge a real `CBPeripheral`, so a synthetic-address-to-peripheral
+table can resolve a guest LE Create Connection to a host peripheral.
+The blocker is what comes after connecting: the guest talks ATT over
+L2CAP (fixed channel, CID 4), and there is no L2CAP/ATT layer in the
+HCI core and no fixed-channel API on iOS (`openL2CAPChannel:` is for
+PSM credit-based channels, not ATT). So the HCI core still answers
+a Create Connection with a failed Connection Complete (Page Timeout)
+instead of pretending to connect -- connecting without ATT would be
+worse than failing, because the guest would then try to use an ACL
+handle that has no peer. Phase 2 BLE connections mean building that
+ATT proxy (peripheral table with a ~30 s TTL, strong `CBPeripheral`
+references, a synthetic-handle ATT translator), and it is probably
+only worth it for sensors (battery, heart rate); BLE HID is a dead
+end, since iOS owns HID-over-GATT itself.
 
 ### Classic Bluetooth
 
@@ -107,11 +141,17 @@ file onto / off the Mac" -- without pretending the AirDrop sheet is
 involved.
 
 A future Phase 2 could add an AirDrop-*compatible* transfer (the
-open-source AirDrop protocol over the local network, mDNS + TLS,
-as in OpenDrop) as a guest LaunchAgent paired with a Henge share
-extension -- files would move phone-to-Mac over the local network,
-but the macOS AirDrop UI itself would still not be the transport.
-That is a separate project, not a device fix.
+open-source AirDrop protocol over the local network, mDNS + TLS)
+as a guest LaunchAgent paired with a Henge share extension -- files
+would move phone-to-Mac over the local network, but the macOS
+AirDrop UI itself would still not be the transport. That is a
+separate project, not a device fix. Note: OpenDrop, the usual
+reference implementation, is GPL-3.0, so nothing can be borrowed
+from it -- a compatible transfer would have to be written from the
+protocol, not from its code. The share extension is the better first
+step anyway: the guest agent already polls the shared folder every
+5 seconds, so a share extension writing into it plus an arrival
+push from `host/share.c` is a small, honest feature on its own.
 
 ## How it is built
 
@@ -134,21 +174,28 @@ this iPhone/iPad's Bluetooth radio
 
 - `devices/bt_hci.h` / `bt_hci.c`: the HCI core. Pure C11, no machine
   or iOS dependency. Handles Reset, Read Local Version / BD_ADDR /
-  Buffer Size / Supported Commands / Features, the LE command set
-  (event mask, buffer size, features, advertising data/scan response,
+  Buffer Size / Supported Commands / Features / Extended Features,
+  Set Event Mask (and Page 2), Set Event Filter, Host Buffer Size,
+  Host Number of Completed Packets, Set Controller To Host Flow
+  Control, Read/Write LE Host Supported, the LE command set (event
+  mask, buffer size, features, advertising data/scan response,
   advertise/scan enable, create connection, white list, supported
   states), and ACL out (payload dropped in Phase 1, but Number of
   Completed Packets is still queued so the guest's ACL queue cannot
   stall). Unknown commands answer Unknown HCI Command, the correct
-  HCI reply.
+  HCI reply. Event masks reset to their spec defaults (classic
+  all-on, LE `0x1f`).
 - `devices/xhci.{c,h}`: port 3 and the third device. HCI commands
   arrive as class requests on the control endpoint and are picked up
   in the DATA stage; HCI events go out on the interrupt endpoint
   (DCI 3), ACL in/out on the bulk endpoints (DCI 5 in, DCI 4 out).
   The `HvBtHci *bt` pointer sits before `usbcmd` in the struct, so
   the snapshot ranges never save it; a snapshot restore resets the
-  controller (`host/snapshot.c`) and the guest's bluetoothd
-  re-initialises it.
+  controller and replugs the dongle (`hv_xhci_bt_replug`), and the
+  guest's bluetoothd re-initialises it on re-enumeration.
+- `host/snapshot.c`: the restore path resets the controller, replugs
+  port 3, and refuses a restore when `HV_NO_BT` differs from the
+  snapshot's (the flag is mixed into the fingerprint).
 - `host/vm.c`: `mac_bt0` (`02:48:56:4d:00:02`) and `mac_wifi0`
   (`...:03`) join `mac_en0` (`...:01`) under one
   locally-administered prefix.
@@ -156,10 +203,13 @@ this iPhone/iPad's Bluetooth radio
   attach (after a successful boot/resume, from
   `HengeBluetoothBridge.attachIfEnabled()` in SessionView); the
   managers are created on the main queue, and transport callbacks hop
-  there from the guest CPU thread.
+  there from the guest CPU thread. Discovery reports are rate limited
+  to one per peripheral per second. Detach (called through a weak
+  reference from `henge-vm.c` before the board is freed) clears the
+  transport synchronously and stops the managers on the main queue.
 - `ios/Henge/Bluetooth/HengeBluetoothBridge.swift`: the Settings
-  toggle (`henge.bluetooth.enabled`, on by default) and the attach
-  call.
+  toggle (`henge.bluetooth.enabled`, on by default), the attach
+  call, and the one-line status shown under the toggle.
 - `ios/Henge/Info.plist`: `NSBluetoothAlwaysUsageDescription` /
   `NSBluetoothPeripheralUsageDescription` -- without these, iOS
   refuses to create the managers at all. The first attach is when
@@ -182,10 +232,10 @@ On a phone, after sideloading a build from this branch:
    on, with no "No Bluetooth hardware" error.
 2. Open Bluetooth settings on the guest and on a nearby iPhone: the
    guest should list nearby BLE devices, and the nearby iPhone's
-   Bluetooth screen should see an unnamed/CSR device advertising
-   (the guest's address is the synthetic one; it will not show the
-   Mac's name, because the name comes from the advertising packet
-   the guest builds).
+   Bluetooth screen should see the guest advertising under the name
+   the guest set (the local-name field of the advertising packet the
+   guest builds; service UUIDs go out with it, manufacturer data
+   does not).
 3. `HV_XHCI_LOG=1` in `henge-env.txt` logs the guest's USB control
    requests, including the Bluetooth ones, to `henge.log`.
 4. AirDrop: open Finder > AirDrop on the guest. It will show the
@@ -196,10 +246,17 @@ On a phone, after sideloading a build from this branch:
 
 ## Open questions (for the next person)
 
-- Can advertisement-content matching (name + service UUIDs +
-  manufacturer data, captured at scan time) map a guest LE Create
-  Connection to a `CBPeripheral` reliably enough to ship? That is
-  the whole of Phase 2 BLE connections.
+- BLE connections: the address-to-peripheral mapping is solved in
+  principle (a synthetic-address-to-`CBPeripheral` table, since
+  discovery hands the bridge real `CBPeripheral` objects). The
+  remaining work is the ATT proxy on L2CAP fixed channel 4, which
+  needs a new layer in the HCI core. Worth it only for sensors.
+- Does the snapshot replug actually re-sync the guest? It is staged
+  on the guest acknowledging the disconnect by clearing the
+  connect-change bit; if macOS's driver handles that differently,
+  the dongle stays unplugged after a restore until the next
+  controller reset. Test: snapshot with Bluetooth advertising on,
+  restore, and watch whether the guest re-enumerates port 3.
 - Does macOS 27's bluetoothd accept the CSR8510 on a VirtualMac2,1
   guest exactly as macOS 26.4.1's did, or does Golden Gate add a
   model/identity check (the guest reports as a virtual Mac)? The

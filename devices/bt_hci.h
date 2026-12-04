@@ -66,10 +66,14 @@ typedef struct HvBtTransport {
     void (*scan_start)(void *opaque);
     void (*scan_stop)(void *opaque);
     /* Guest asked to connect to peer_addr (LE Create Connection). The
-       host cannot map a BD_ADDR to a CoreBluetooth peripheral -- iOS
-       never exposes BLE addresses to apps -- so a transport that cannot
-       do the mapping leaves this NULL, and the core answers the guest
-       with a failed Connection Complete instead of pretending. */
+       mapping itself is possible -- discovery hands the bridge a real
+       CBPeripheral, so a synthetic-address-to-peripheral table can
+       resolve it -- but Phase 1 leaves this NULL anyway: the guest
+       talks ATT over L2CAP fixed channel 4 after connecting, and
+       there is no ATT layer yet. Connecting without it would hand the
+       guest an ACL handle with no peer, which is worse than failing.
+       So the core answers the guest with a failed Connection Complete
+       instead of pretending. See docs/bluetooth-airdrop.md. */
     void (*connect)(void *opaque, const uint8_t peer_addr[6], uint8_t peer_addr_type);
 } HvBtTransport;
 
@@ -85,6 +89,9 @@ typedef struct HvBtHci {
     int scan_enabled;
     int le_event_mask[8];
     uint8_t event_mask[8];
+    uint8_t event_mask_page2[8];
+    uint8_t le_host_supported; /* Write LE Host Supported (0x0C6D) */
+    uint8_t le_simul_host;    /* ...and whether LE + BR/EDR run together */
     uint16_t pending_create_handle; /* 0: no LE Create Connection outstanding */
     uint8_t pending_create_addr[6];
     uint8_t pending_create_addr_type;

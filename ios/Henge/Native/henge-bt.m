@@ -24,14 +24,17 @@
  *    CoreBluetooth identifier, stable for the session. They are real
  *    enough for the guest to list and show nearby devices, and they are
  *    NOT the devices' actual addresses.
- *  - Because of that, a guest LE Create Connection cannot be mapped back
- *    to a CBPeripheral, so the HCI core answers it with a failed
- *    Connection Complete (Page Timeout) instead of pretending to
- *    connect. BLE connections, classic Bluetooth (audio, HID, file
- *    transfer over classic), and AirDrop are Phase 2 or impossible on
- *    stock iOS -- see docs/bluetooth-airdrop.md. Do not "fix" this by
- *    inventing a connection: the guest would then try to use an ACL
- *    handle that has no peer.
+ *  - A guest LE Create Connection *could* be mapped back: discovery
+ *    hands the bridge a real CBPeripheral, so a
+ *    synthetic-address-to-peripheral table would resolve it. What is
+ *    missing is the ATT layer the guest speaks over L2CAP fixed
+ *    channel 4 after connecting, so the HCI core still answers with
+ *    a failed Connection Complete (Page Timeout) instead of
+ *    pretending to connect. BLE connections, classic Bluetooth
+ *    (audio, HID, file transfer over classic), and AirDrop are Phase 2
+ *    or impossible on stock iOS -- see docs/bluetooth-airdrop.md. Do
+ *    not "fix" this by inventing a connection: the guest would then
+ *    try to use an ACL handle that has no peer.
  *  - CoreBluetooth calls must happen on the main queue (the managers
  *    are created with queue:nil, i.e. the main queue). The HCI core
  *    calls the transport from the guest CPU thread, so every callback
@@ -50,6 +53,9 @@
 @property (nonatomic, strong) CBPeripheralManager *peripheral;
 @property (nonatomic) BOOL wantScan;
 @property (nonatomic, strong) NSDictionary<NSString *, id> *pendingAdvertisement;
+/* Last LE Advertising Report forwarded per peripheral, for the 1-second
+   rate limit in didDiscoverPeripheral (below). Main queue only. */
+@property (nonatomic, strong) NSMutableDictionary<NSUUID *, NSDate *> *lastReport;
 @end
 
 static HengeBTBridge *sharedBridge(void) {
@@ -131,13 +137,22 @@ static NSDictionary<NSString *, id> *bt_dictionary_from_adv_data(const uint8_t *
             } else if (type == 0x07) {
                 for (uint8_t j = 0; j + 15 < data_len; j += 16)
                     [services addObject:[CBUUID UUIDWithData:[NSData dataWithBytes:data + j length:16]]];
-            } else if (type == 0xff) {
-                dict[CBAdvertisementDataManufacturerDataKey] = [NSData dataWithBytes:data length:data_len];
             }
+            /* Manufacturer data (0xff) is deliberately not carried over:
+               startAdvertising drops it (see the note at the end of
+               this function). The scan direction keeps it -- discovery
+               data does include manufacturer data. */
             i += (uint8_t)(1 + field_len);
         }
     }
     if (services.count) dict[CBAdvertisementDataServiceUUIDsKey] = services;
+    /* That is all iOS will send: CBPeripheralManager advertising honours
+       only the local name and the service UUIDs. Manufacturer data (and
+       anything else the guest put in its packet) is silently dropped by
+       startAdvertising -- "The advertisement key 'Manufacturer Data' is
+       not allowed in CoreBluetooth" -- so it is left out here rather
+       than pretending the guest's full packet goes out. What nearby
+       devices see is the guest's name and service UUIDs. */
     return dict;
 }
 
@@ -148,6 +163,10 @@ static void bt_adv_start(void *opaque, const uint8_t *adv, uint8_t adv_len,
     HengeBTBridge *bridge = (__bridge HengeBTBridge *)opaque;
     NSDictionary *dict = bt_dictionary_from_adv_data(adv, adv_len, scan_rsp, scan_rsp_len);
     dispatch_async(dispatch_get_main_queue(), ^{
+        /* A stale callback can land after detach (the guest CPU thread
+           read the transport before detach cleared it): never restart
+           advertising or scanning for a core that is gone. */
+        if (!bridge.bt) return;
         bridge.pendingAdvertisement = dict;
         if (bridge.peripheral.state == CBManagerStatePoweredOn) [bridge.peripheral startAdvertising:dict];
     });
@@ -156,6 +175,7 @@ static void bt_adv_start(void *opaque, const uint8_t *adv, uint8_t adv_len,
 static void bt_adv_stop(void *opaque) {
     HengeBTBridge *bridge = (__bridge HengeBTBridge *)opaque;
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (!bridge.bt) return;
         bridge.pendingAdvertisement = nil;
         [bridge.peripheral stopAdvertising];
     });
@@ -164,6 +184,7 @@ static void bt_adv_stop(void *opaque) {
 static void bt_scan_start(void *opaque) {
     HengeBTBridge *bridge = (__bridge HengeBTBridge *)opaque;
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (!bridge.bt) return;
         bridge.wantScan = YES;
         if (bridge.central.state == CBManagerStatePoweredOn)
             [bridge.central scanForPeripheralsWithServices:nil
@@ -174,6 +195,7 @@ static void bt_scan_start(void *opaque) {
 static void bt_scan_stop(void *opaque) {
     HengeBTBridge *bridge = (__bridge HengeBTBridge *)opaque;
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (!bridge.bt) return;
         bridge.wantScan = NO;
         [bridge.central stopScan];
     });
@@ -182,10 +204,16 @@ static void bt_scan_stop(void *opaque) {
 @implementation HengeBTBridge
 
 - (void)attach:(HvBtHci *)bt {
-    if (self.bt == bt) return;
+    /* Always (re)set the transport, even for the same pointer: if the
+       allocator reused the address for a new core after a session, an
+       early return here would leave the new core with no transport.
+       If this replaces a different live core, clear its transport
+       first so its callbacks cannot reach the bridge afterwards. */
+    if (self.bt && self.bt != bt) hv_bt_hci_set_transport(self.bt, NULL);
     self.bt = bt;
     if (!self.central) self.central = [[CBCentralManager alloc] initWithDelegate:self queue:nil];
     if (!self.peripheral) self.peripheral = [[CBPeripheralManager alloc] initWithDelegate:self queue:nil];
+    if (!self.lastReport) self.lastReport = [NSMutableDictionary dictionary];
     HvBtTransport t = {.opaque = (__bridge void *)self,
                        .advertise_start = bt_adv_start, .advertise_stop = bt_adv_stop,
                        .scan_start = bt_scan_start, .scan_stop = bt_scan_stop,
@@ -196,12 +224,34 @@ static void bt_scan_stop(void *opaque) {
 
 - (void)detach {
     if (!self.bt) return;
+    /* Clear the transport synchronously: the caller (henge-vm.c's
+       destroy path) frees the core right after this returns, and a
+       discovery arriving in between would call into freed memory.
+       The CoreBluetooth stops hop to the main queue -- the managers
+       were created there, and detach can run on the VM thread. */
     hv_bt_hci_set_transport(self.bt, NULL);
     self.bt = NULL;
     self.wantScan = NO;
     self.pendingAdvertisement = nil;
-    [self.central stopScan];
-    [self.peripheral stopAdvertising];
+    [self.lastReport removeAllObjects];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.central stopScan];
+        [self.peripheral stopAdvertising];
+    });
+}
+
+/* One line for Settings: what the bridge can see right now. Read when
+   the view renders; reopening Settings refreshes it. */
+- (NSString *)status {
+    if (!self.bt) return @"Not attached yet — start a Mac with Bluetooth on";
+    CBManagerState cs = self.central.state, ps = self.peripheral.state;
+    if (cs == CBManagerStateUnauthorized || ps == CBManagerStateUnauthorized)
+        return @"Bluetooth permission denied — allow it in iOS Settings";
+    if (cs == CBManagerStatePoweredOff || ps == CBManagerStatePoweredOff)
+        return @"Bluetooth is off in iOS Settings";
+    if (cs == CBManagerStatePoweredOn && ps == CBManagerStatePoweredOn)
+        return @"On — the Mac can discover nearby BLE devices";
+    return @"Waiting for Bluetooth…";
 }
 
 /* A synthetic, session-stable address for a discovered peripheral:
@@ -229,6 +279,14 @@ static void bt_scan_stop(void *opaque) {
                       RSSI:(NSNumber *)RSSI {
     (void)central;
     if (!self.bt || RSSI.intValue == 127) return;
+    /* With AllowDuplicatesKey the same peripheral is reported on every
+       advertisement, several times a second, into a 64-slot event
+       queue the guest drains at its own pace. One report per peripheral
+       per second is plenty for a discovery list. */
+    NSDate *now = [NSDate date];
+    NSDate *last = self.lastReport[peripheral.identifier];
+    if (last && [now timeIntervalSinceDate:last] < 1.0) return;
+    self.lastReport[peripheral.identifier] = now;
     uint8_t addr[6];
     [self syntheticAddressForPeripheral:peripheral into:addr];
     NSData *adv = bt_adv_data_from_dictionary(advertisementData);
@@ -255,4 +313,8 @@ void henge_bt_attach(void) {
 
 void henge_bt_detach(void) {
     [sharedBridge() detach];
+}
+
+const char *henge_bt_status(void) {
+    return [[sharedBridge() status] UTF8String];
 }

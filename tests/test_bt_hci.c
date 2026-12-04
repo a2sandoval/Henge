@@ -48,6 +48,10 @@ int main(void) {
     static const uint8_t addr[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x02};
     HvBtHci *b = hv_bt_hci_create(addr);
     CHECK(b != NULL);
+    /* Power-on mask defaults: classic all-on, LE 0x1f. */
+    for (int i = 0; i < 8; i++) CHECK(b->event_mask[i] == 0xff);
+    CHECK(((uint8_t *)b->le_event_mask)[0] == 0x1f);
+    for (int i = 1; i < 8; i++) CHECK(((uint8_t *)b->le_event_mask)[i] == 0);
     HvBtTransport t = {.opaque = NULL, .advertise_start = fake_adv_start, .advertise_stop = fake_adv_stop,
                        .scan_start = fake_scan_start, .scan_stop = fake_scan_stop, .connect = NULL};
     hv_bt_hci_set_transport(b, &t);
@@ -75,9 +79,79 @@ int main(void) {
     expect_complete(ev, n, 0x1002, 0);
     CHECK(n == 6 + 64);
 
+    /* The Supported Commands bitmap claims exactly what the core
+       implements -- positions from the spec's table, cross-checked
+       against a btmon dump of a real CSR8510. Bitmap byte i is ev[6+i]. */
+#define CMD_BIT(o, bit) (ev[6 + (o)] & (1u << (bit)))
+    CHECK(CMD_BIT(5, 6));  /* Set Event Mask */
+    CHECK(CMD_BIT(5, 7));  /* Reset */
+    CHECK(CMD_BIT(6, 0));  /* Set Event Filter */
+    CHECK(CMD_BIT(7, 5));  /* Write Page Timeout */
+    CHECK(CMD_BIT(7, 7));  /* Write Scan Enable */
+    CHECK(CMD_BIT(9, 0));  /* Read Class of Device */
+    CHECK(CMD_BIT(9, 1));  /* Write Class of Device */
+    CHECK(CMD_BIT(10, 6)); /* Host Buffer Size */
+    CHECK(CMD_BIT(12, 7)); /* Write Inquiry Mode */
+    CHECK(CMD_BIT(14, 3)); /* Read Local Version Information */
+    CHECK(CMD_BIT(14, 5)); /* Read Local Supported Features */
+    CHECK(CMD_BIT(14, 6)); /* Read Local Extended Features */
+    CHECK(CMD_BIT(14, 7)); /* Read Buffer Size */
+    CHECK(CMD_BIT(15, 1)); /* Read BD ADDR */
+    CHECK(CMD_BIT(24, 6)); /* Write LE Host Supported */
+    CHECK(CMD_BIT(25, 0)); /* LE Set Event Mask */
+    CHECK(CMD_BIT(26, 4)); /* LE Create Connection */
+    CHECK(CMD_BIT(27, 3)); /* LE Set Host Channel Classification */
+    CHECK(CMD_BIT(28, 3)); /* LE Read Supported States */
+    CHECK(!CMD_BIT(0, 0));  /* Inquiry: not implemented */
+    CHECK(!CMD_BIT(0, 4));  /* Create Connection (classic): not implemented */
+    CHECK(!CMD_BIT(14, 4)); /* Read Local Supported Commands itself: clear,
+                               matching the real CSR8510, which still answers it */
+    CHECK(!CMD_BIT(25, 6)); /* LE Read Advertising TX Power: not implemented */
+    CHECK(!CMD_BIT(27, 6)); /* LE Encrypt: not implemented */
+#undef CMD_BIT
+
+    /* The standard init sequence the guest's bluetoothd sends: every
+       one of these used to answer Unknown HCI Command. */
+    uint8_t mask8[8] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x11, 0x22};
+    n = cmd(b, 0x0c01, mask8, sizeof mask8, ev); /* Set Event Mask */
+    expect_complete(ev, n, 0x0c01, 0);
+    CHECK(memcmp(b->event_mask, mask8, 8) == 0);
+    uint8_t filter[1] = {0}; /* Set Event Filter: clear all filters */
+    n = cmd(b, 0x0c05, filter, sizeof filter, ev);
+    expect_complete(ev, n, 0x0c05, 0);
+    uint8_t hostbuf[7] = {0x00, 0x04, 0x40, 0x0a, 0x00, 0x0a, 0x00}; /* Host Buffer Size */
+    n = cmd(b, 0x0c33, hostbuf, sizeof hostbuf, ev);
+    expect_complete(ev, n, 0x0c33, 0);
+    uint8_t flow[1] = {0}; /* Set Controller To Host Flow Control: off */
+    n = cmd(b, 0x0c31, flow, sizeof flow, ev);
+    expect_complete(ev, n, 0x0c31, 0);
+    uint8_t hnum[1] = {0}; /* Host Number Of Completed Packets: none */
+    n = cmd(b, 0x0c35, hnum, sizeof hnum, ev);
+    expect_complete(ev, n, 0x0c35, 0);
+    uint8_t page2[8] = {0xaa, 0, 0, 0, 0, 0, 0, 0}; /* Set Event Mask Page 2 */
+    n = cmd(b, 0x0c63, page2, sizeof page2, ev);
+    expect_complete(ev, n, 0x0c63, 0);
+    CHECK(b->event_mask_page2[0] == 0xaa);
+    uint8_t lesup[2] = {1, 0}; /* Write LE Host Supported */
+    n = cmd(b, 0x0c6d, lesup, sizeof lesup, ev);
+    expect_complete(ev, n, 0x0c6d, 0);
+    n = cmd(b, 0x0c6c, NULL, 0, ev); /* Read LE Host Supported */
+    expect_complete(ev, n, 0x0c6c, 0);
+    CHECK(n == 6 + 2 && ev[6] == 1 && ev[7] == 0);
+    uint8_t page0[1] = {0}; /* Read Local Extended Features, page 0 */
+    n = cmd(b, 0x1004, page0, sizeof page0, ev);
+    expect_complete(ev, n, 0x1004, 0);
+    CHECK(n == 6 + 10 && ev[6] == 0 && ev[7] == 0);
+    for (int i = 0; i < 8; i++) CHECK(ev[8 + i] == 0);
+    uint8_t page1[1] = {1}; /* ...page 1 does not exist */
+    n = cmd(b, 0x1004, page1, sizeof page1, ev);
+    expect_complete(ev, n, 0x1004, 0x12);
+
     /* Unknown command: the correct HCI reply, not a hang. */
     n = cmd(b, 0xffff, NULL, 0, ev);
     expect_complete(ev, n, 0xffff, 0x01);
+    n = cmd(b, 0x0401, NULL, 0, ev); /* Inquiry: not implemented */
+    expect_complete(ev, n, 0x0401, 0x01);
 
     /* LE advertising: data is stored, enabling calls the transport. */
     uint8_t adv_data[4] = {3, 0x02, 0x01, 0x06};
@@ -133,11 +207,19 @@ int main(void) {
     CHECK(memcmp(out, acl, sizeof acl) == 0);
     CHECK(hv_bt_hci_poll_acl(b, out, sizeof out) == 0);
 
-    /* Reset clears the queues. */
+    /* Reset clears the queues and restores the mask defaults. */
+    uint8_t zero8[8] = {0};
+    n = cmd(b, 0x0c01, zero8, sizeof zero8, ev);
+    expect_complete(ev, n, 0x0c01, 0);
+    n = cmd(b, 0x2001, zero8, sizeof zero8, ev);
+    expect_complete(ev, n, 0x2001, 0);
     n = cmd(b, 0x0c03, NULL, 0, ev);
     expect_complete(ev, n, 0x0c03, 0);
     CHECK(hv_bt_hci_poll_event(b, ev, sizeof ev) == 0);
     CHECK(adv_stops == 2 && scan_stops == 2); /* reset stops the radio */
+    for (int i = 0; i < 8; i++) CHECK(b->event_mask[i] == 0xff);
+    CHECK(((uint8_t *)b->le_event_mask)[0] == 0x1f);
+    for (int i = 1; i < 8; i++) CHECK(((uint8_t *)b->le_event_mask)[i] == 0);
 
     hv_bt_hci_destroy(b);
     if (failures) {

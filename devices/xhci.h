@@ -44,6 +44,11 @@ typedef struct HvXhci {
        is never saved or restored -- a snapshot restore resets the
        controller instead of resurrecting a stale host pointer. */
     HvBtHci *bt;
+    /* Snapshot restore replugged the Bluetooth dongle (port 3) and is
+       waiting for the guest to acknowledge the disconnect: set on
+       restore, cleared when the guest clears the connect-change bit.
+       Lives up here with `bt`, outside the snapshot ranges. */
+    int bt_replug;
     /* operational */
     uint32_t usbcmd, usbsts, dnctrl, config;
     uint64_t dcbaap;
@@ -104,6 +109,11 @@ HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus, const uint8_t bd_addr[6]);
 /* The Bluetooth controller on this bus, or NULL with HV_NO_BT=1. The
    host (Swift CoreBluetooth bridge) sets its transport on this. */
 HvBtHci *hv_xhci_bt(HvXhci *x);
+/* Snapshot restore: drop the Bluetooth dongle off port 3 and raise a
+   connect change, so the guest re-enumerates it (see the port_write
+   hook, which reconnects it once the guest acknowledges the
+   disconnect). No-op when there is no controller. */
+void hv_xhci_bt_replug(HvXhci *x);
 /* Any thread: a key went down or up (HID usage page 7 usage, e.g. 4 = A; 0xe0-0xe7 are modifiers). */
 void hv_xhci_key(HvXhci *x, uint8_t usage, int down);
 /* The same, by Linux input key code (what the host UI produces). */

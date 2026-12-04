@@ -106,6 +106,10 @@ static uint64_t fingerprint(void) {
     MIX(sizeof(HvXhci)), MIX(offsetof(HvXhci, usbcmd)), MIX(offsetof(HvXhci, mu)), MIX(offsetof(HvXhci, reports));
     MIX(sizeof(HvVirtio)), MIX(sizeof(HvVirtq)), MIX(sizeof(HvVirtioSnd)), MIX(sizeof(HvVirtioInput));
     MIX(sizeof(HvVirtioBalloon)), MIX(sizeof(HvPciDev)), MIX(sizeof(HvPcie)), MIX(sizeof(HvAes)), MIX(sizeof(HvBdif));
+    /* Whether the Bluetooth dongle exists at all: a snapshot taken with
+       it present cannot be restored with HV_NO_BT=1, or the restored
+       port 3 would look connected while x->bt is NULL. */
+    MIX(getenv("HV_NO_BT") != NULL);
     MIX(sizeof(HvPl011)), MIX(sizeof(HvPl031)), MIX(sizeof(HvPl061)), MIX(sizeof(HvVmapple));
     MIX(hv_pvg_lite_state(NULL, NULL, 0)), MIX(CHUNK_PAGES), MIX(PAGE);
 #undef MIX
@@ -579,8 +583,16 @@ static int load_devices(R *r, HvVmapple *b, void **display, uint64_t *display_le
             return -1;
         /* Bluetooth state is not snapshotted (the controller pointer lives
            before usbcmd, outside the saved ranges, on purpose): reset it,
-           and let the guest's bluetoothd re-initialise it on resume. */
-        if (x->bt) hv_bt_hci_reset(x->bt);
+           then replug the dongle so the guest re-enumerates it from
+           scratch. Reset alone leaves the guest believing the
+           controller is still up -- advertising and scanning on, host
+           radio idle -- with nothing to re-sync them until the user
+           toggles Bluetooth. The replug's reconnect half runs when
+           the guest acknowledges the disconnect (devices/xhci.c). */
+        if (x->bt) {
+            hv_bt_hci_reset(x->bt);
+            hv_xhci_bt_replug(x);
+        }
     }
     void *blob;
     uint64_t len;

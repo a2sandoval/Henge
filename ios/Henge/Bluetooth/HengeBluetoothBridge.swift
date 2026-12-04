@@ -11,8 +11,10 @@ import Foundation
 ///
 /// What works in this phase: Bluetooth appears in the guest, and BLE
 /// discovery works both ways -- the guest sees nearby BLE devices, and
-/// nearby Apple devices can see the guest advertising. BLE connections,
-/// classic Bluetooth, and AirDrop do not: see docs/bluetooth-airdrop.md.
+/// nearby devices can see the guest's name and service UUIDs (that is
+/// all iOS lets an app advertise; the guest's manufacturer data does
+/// not go out). BLE connections, classic Bluetooth, and AirDrop do
+/// not: see docs/bluetooth-airdrop.md.
 enum HengeBluetoothBridge {
     static let enabledKey = "henge.bluetooth.enabled"
 
@@ -27,5 +29,10 @@ enum HengeBluetoothBridge {
 
     static func detach() {
         henge_bt_detach()
+    }
+
+    /// One line for Settings, read when the view renders.
+    static var status: String {
+        String(cString: henge_bt_status())
     }
 }

@@ -880,10 +880,41 @@ static void port_connect(HvXhci *x) {
     }
 }
 
+/* Port 3 is the Bluetooth dongle (device index 2). */
+#define BT_PORT 2
+
+void hv_xhci_bt_replug(HvXhci *x) {
+    if (!x || !x->bt) return;
+    /* A snapshot restore reset the HCI core while the guest still
+       thinks the dongle is up: the guest's bluetoothd state and the
+       host radio are out of sync, and nothing re-syncs them until the
+       guest re-initialises the controller. A physical unplug is the
+       re-sync the guest already knows how to handle: drop the port,
+       raise the connect change, and let the guest notice. The
+       reconnect half is in port_write, below: when the guest
+       acknowledges the disconnect by clearing CSC, the dongle comes
+       back and the guest enumerates it from scratch. */
+    x->bt_replug = 1;
+    x->portsc[BT_PORT] &= ~PORT_CCS;
+    x->portsc[BT_PORT] |= PORT_CSC;
+    port_event(x, BT_PORT);
+}
+
 static void port_write(HvXhci *x, int p, uint32_t v) {
     if (xlog()) fprintf(stderr, "xhci: portsc write %08x (was %08x)\n", v, x->portsc[p]);
     uint32_t s = x->portsc[p];
     s &= ~(v & PORT_CHANGES); /* write 1 to clear */
+    if (x->bt_replug && p == BT_PORT && (v & PORT_CSC) && !(s & PORT_CCS)) {
+        /* The guest acknowledged the restore-time disconnect: plug
+           the dongle back in. It is enumerated from scratch, so the
+           guest's bluetoothd re-runs its init against the reset
+           controller and the host radio. */
+        x->bt_replug = 0;
+        s |= PORT_CCS | PORT_CSC;
+        x->portsc[p] = s;
+        port_event(x, p);
+        return;
+    }
     if (v & PORT_PED) s &= ~PORT_PED;
     if (v & PORT_PR) { /* reset: enabled, in U0 */
         s = (s & ~(0xfu << PORT_PLS_SHIFT)) | PORT_PED | PORT_PRC;
@@ -933,6 +964,9 @@ static void reset(HvXhci *x) {
     x->tp_f1_len = 0;
     x->bt_cmd_pending = 0;
     x->bt_cmd_len = 0;
+    /* A controller reset re-enumerates every port itself, so a
+       restore-time replug waiting on the guest is moot. */
+    x->bt_replug = 0;
     if (x->bt) hv_bt_hci_reset(x->bt);
     for (int p = 0; p < HV_XHCI_PORTS; p++)
         x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p == 1 ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;

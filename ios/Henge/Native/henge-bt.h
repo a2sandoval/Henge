@@ -13,5 +13,7 @@
 void henge_bt_attach(void);
 /* Stop the host radio and clear the transport (e.g. when the Mac stops). */
 void henge_bt_detach(void);
+/* One line for Settings: what the bridge can see right now. Never NULL. */
+const char *henge_bt_status(void);
 
 #endif
