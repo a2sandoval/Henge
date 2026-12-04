@@ -209,6 +209,7 @@ struct SessionView: View {
         .modifier(ExternalMacDisplayModifier(presentation: MacPresentation(display: display, aspect: mac.aspect)))
         .task(id: bootAttempt) { await run() }
         .task { await Sharing.followMacClipboard() }
+        .task { await Sharing.stageSharedFilesPeriodically() }
     }
 
     /// When there is something of the app's to point at, iPadOS gets its own pointer back.

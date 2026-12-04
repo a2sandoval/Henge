@@ -16,9 +16,56 @@ enum Sharing {
     /// Before a Mac starts.
     static func prepare() {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        stageSharedFiles()
         // A Unix socket's path can't be long, so the short temporary folder.
         let socket = (NSTemporaryDirectory() as NSString).appendingPathComponent("s.sock")
         henge_vm_share(folder.path, socket, Bundle.main.path(forResource: "henge-agent", ofType: "gz"))
+    }
+
+    /// The App Group container the Send to Mac extension writes into (docs/sharing.md). The extension
+    /// cannot write into this app's Documents folder, so files wait here until the app stages them.
+    /// Nil when the group entitlement did not survive signing.
+    static var groupSharedFolder: URL? {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.henge.app.shared")?
+            .appendingPathComponent("Shared", isDirectory: true)
+    }
+
+    /// A name in `folder` that does not collide with what is already there: "Photo 2.png",
+    /// never an overwrite.
+    static func uniqueURL(for name: String, in folder: URL) -> URL {
+        let base = (name as NSString).deletingPathExtension
+        let ext = (name as NSString).pathExtension
+        var candidate = folder.appendingPathComponent(name)
+        var n = 2
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            candidate = folder.appendingPathComponent(ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)")
+            n += 1
+        }
+        return candidate
+    }
+
+    /// Move what the Send to Mac extension left in the group container into Documents/Shared, where
+    /// the guest sees it at ~/Henge. Runs before a Mac starts and on a timer while one runs, so files
+    /// shared while the Mac is up land without a restart. Half-written ".part" files are left alone:
+    /// the extension renames them when the write is done.
+    static func stageSharedFiles() {
+        guard let staging = groupSharedFolder else { return }
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(atPath: staging.path) else { return }
+        try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        for name in items where !name.hasPrefix(".") && (name as NSString).pathExtension != "part" {
+            let source = staging.appendingPathComponent(name)
+            try? fm.moveItem(at: source, to: uniqueURL(for: name, in: folder))
+        }
+    }
+
+    /// While a session is active, stage every few seconds so a file shared in Split View or
+    /// Stage Manager reaches the running Mac without a restart.
+    static func stageSharedFilesPeriodically() async {
+        while !Task.isCancelled {
+            stageSharedFiles()
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+        }
     }
 
     /// The helper asks the server for news at most 25 s apart.

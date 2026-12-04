@@ -27,6 +27,7 @@ grep -E "BUILD" "$DD.buildlog" || true
 APP="$DD/Build/Products/Release-iphoneos/Henge.app"
 rc=0
 for f in "$APP/Henge" "$APP/henge-jit.js" "$APP/PlugIns/HengeJITHelper.appex/HengeJITHelper" \
+         "$APP/PlugIns/SendToMac.appex/SendToMac" \
          "$APP/Frameworks/StikJIT.framework/StikJIT" "$APP/Frameworks/StikJIT.framework/Info.plist"; do
     if [ -f "$f" ]; then printf "  ok       %s\n" "${f#$APP/}"; else echo "  MISSING  ${f#$APP/}" >&2; rc=1; fi
 done
@@ -54,6 +55,15 @@ fi
 sign() { codesign --force --sign - --timestamp=none "$@"; }
 for fw in "$SAPP"/Frameworks/*.framework; do [ -d "$fw" ] && sign "$fw"; done
 for ex in "$SAPP"/PlugIns/*.appex; do [ -d "$ex" ] && sign "$ex"; done
+# The share extension needs its App Group entitlement in its own signature (docs/sharing.md): the
+# loop above signs appexes without entitlements, so sign it again with them, and check the group
+# actually landed — without it the extension's containerURL returns nil and shares go nowhere.
+if [ -d "$SAPP/PlugIns/SendToMac.appex" ]; then
+    sign --entitlements "$IOS/Henge/SendToMac/SendToMac.entitlements" "$SAPP/PlugIns/SendToMac.appex"
+    codesign -d --entitlements - "$SAPP/PlugIns/SendToMac.appex" 2>/dev/null \
+        | grep -q "group.com.henge.app.shared" \
+        || { echo "==> SendToMac is missing the App Group entitlement; refusing to package" >&2; exit 1; }
+fi
 sign --entitlements "$ENT" "$SAPP"
 EMBEDDED=$(codesign -d --entitlements - "$SAPP" 2>&1 || true)
 # Every key the entitlements file asks for must be in the signature.

@@ -11,5 +11,12 @@
 	<!-- Room for guest RAM and the JIT region (Henge.entitlements). -->
 	<key>com.apple.developer.kernel.increased-memory-limit</key>
 	<true/>
+	<!-- The App Group the Send to Mac extension writes into (docs/sharing.md). It must match the
+	     extension's group, or staging silently finds nothing. Whether a personal team can carry
+	     this through SideStore / AltStore re-signing is unverified; see the docs. -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.henge.app.shared</string>
+	</array>
 </dict>
 </plist>

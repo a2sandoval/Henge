@@ -17,5 +17,12 @@
 	<!-- Guest RAM plus the JIT region's two mappings sit past the default address-space cap. -->
 	<key>com.apple.developer.kernel.extended-virtual-addressing</key>
 	<true/>
+	<!-- Shared with the Send to Mac share extension (docs/sharing.md): files shared from other apps
+	     land in this group, and the app stages them into Documents/Shared for the guest. SideStore /
+	     AltStore re-signing must preserve this; unverified on a personal team. -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.henge.app.shared</string>
+	</array>
 </dict>
 </plist>

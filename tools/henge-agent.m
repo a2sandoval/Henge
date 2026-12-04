@@ -1,6 +1,9 @@
 // Runs inside macOS on a Henge virtual Mac, as a LaunchAgent. It keeps the clipboard in step with the device,
-// and keeps the shared folder mounted. It talks to host/share.c at 10.0.2.4, which only exists inside Henge.
+// keeps the shared folder mounted, and tells the Mac when a file arrives in the shared folder.
+// It talks to host/share.c at 10.0.2.4, which only exists inside Henge.
 #import <AppKit/AppKit.h>
+#import <UserNotifications/UserNotifications.h>
+#include <CoreServices/CoreServices.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -118,11 +121,135 @@ static void keepMounted(void) {
     [task launchAndReturnError:NULL];
 }
 
+// The shared folder, watched for files arriving from the device (docs/sharing.md).
+static NSMutableSet<NSString *> *knownNames;    // names present at the last poll
+static NSMutableArray<NSString *> *pendingNames; // arrived, not yet notified
+static NSTimer *notifyTimer;
+static BOOL baselineDone;
+
+// A notification, through the notification center when it will take one, else osascript. The center
+// needs a bundle identity this bare binary may not carry, so the osascript path is real, not vestigial.
+static void postViaOsascript(NSString *body) {
+    // display notification takes an AppleScript string: escape backslash and quote.
+    NSString *safe = [[body stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"]
+        stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
+    task.arguments = @[@"-e", [NSString stringWithFormat:@"display notification \"%@\" with title \"Henge\"", safe]];
+    task.standardOutput = NSFileHandle.fileHandleWithNullDevice;
+    task.standardError = NSFileHandle.fileHandleWithNullDevice;
+    [task launchAndReturnError:NULL];
+}
+
+static void notifyArrived(NSArray<NSString *> *names) {
+    NSString *body;
+    if (names.count == 1) {
+        body = [NSString stringWithFormat:@"“%@” arrived in the Shared folder", names[0]];
+    } else if (names.count <= 3) {
+        body = [NSString stringWithFormat:@"%@ arrived in the Shared folder", [names componentsJoinedByString:@", "]];
+    } else {
+        body = [NSString stringWithFormat:@"%lu files arrived in the Shared folder", (unsigned long)names.count];
+    }
+    UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+    [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+        if (settings.authorizationStatus == UNAuthorizationStatusDenied) {
+            postViaOsascript(body);
+            return;
+        }
+        UNMutableNotificationContent *content = [UNMutableNotificationContent new];
+        content.title = @"Henge";
+        content.body = body;
+        UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:[NSUUID UUID].UUIDString
+                                                                              content:content trigger:nil];
+        [center addNotificationRequest:request withCompletionHandler:^(NSError *error) {
+            if (error) postViaOsascript(body);
+        }];
+    }];
+}
+
+// Arrivals are coalesced: several files landing at once make one notification, a couple of seconds
+// after the last one, so a burst of shares does not buzz the Mac repeatedly.
+static void noteNewNames(NSArray<NSString *> *names) {
+    for (NSString *name in names) {
+        if ([name hasPrefix:@"."]) continue;
+        if (![knownNames containsObject:name]) {
+            [knownNames addObject:name];
+            if (![pendingNames containsObject:name]) [pendingNames addObject:name];
+        }
+    }
+    if (!pendingNames.count) return;
+    [notifyTimer invalidate];
+    notifyTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:NO block:^(NSTimer *timer) {
+        (void)timer;
+        NSArray *batch = [pendingNames copy];
+        [pendingNames removeAllObjects];
+        notifyArrived(batch);
+    }];
+}
+
+static void fseventsCallback(ConstFSEventStreamRef stream, void *info, size_t count, void *paths,
+                             const FSEventStreamEventFlags *flags, const FSEventStreamEventId *ids) {
+    (void)stream; (void)info; (void)ids;
+    char **list = paths;
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (size_t i = 0; i < count; i++) {
+        if (!(flags[i] & (kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRenamed))) continue;
+        NSString *name = [NSString stringWithUTF8String:list[i]].lastPathComponent;
+        if ([name hasPrefix:@"."]) continue;
+        [names addObject:name];
+    }
+    if (names.count) dispatch_async(dispatch_get_main_queue(), ^{ noteNewNames(names); });
+}
+
+// A poll, because FSEvents may not fire for changes the server made to a WebDAV mount: the file
+// arrives from the iPad, not through the guest's filesystem. The first listing after the mount
+// appears is the baseline and notifies nothing.
+static void pollSharedFolder(void) {
+    NSString *point = mountPoint();
+    NSArray<NSString *> *items = [NSFileManager.defaultManager contentsOfDirectoryAtPath:point error:NULL];
+    if (!items) return; // not mounted yet
+    NSSet<NSString *> *current = [NSSet setWithArray:items];
+    if (!baselineDone) {
+        knownNames = [current mutableCopy];
+        baselineDone = YES;
+        return;
+    }
+    NSMutableArray<NSString *> *fresh = [NSMutableArray array];
+    for (NSString *name in current) {
+        if (![knownNames containsObject:name]) [fresh addObject:name];
+    }
+    if (fresh.count) noteNewNames(fresh);
+    knownNames = [current mutableCopy];
+}
+
+static void startSharedFolderWatcher(void) {
+    knownNames = [NSMutableSet set];
+    pendingNames = [NSMutableArray array];
+    // Notification permission, asked once. If the person says no, arrivals fall back to osascript.
+    [UNUserNotificationCenter.currentNotificationCenter
+        requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound)
+                      completionHandler:^(BOOL granted, NSError *error) { (void)granted; (void)error; }];
+    FSEventStreamContext context = {0, NULL, NULL, NULL, NULL};
+    FSEventStreamRef stream = FSEventStreamCreate(NULL, &fseventsCallback, &context,
+                                                  (__bridge CFArrayRef)@[mountPoint()],
+                                                  kFSEventStreamEventIdSinceNow, 1.0,
+                                                  kFSEventStreamCreateFlagFileEvents);
+    if (stream) {
+        FSEventStreamScheduleWithRunLoop(stream, CFRunLoopGetMain(), kCFRunLoopDefaultMode);
+        FSEventStreamStart(stream);
+    }
+    [NSTimer scheduledTimerWithTimeInterval:5.0 repeats:YES block:^(NSTimer *timer) {
+        (void)timer;
+        pollSharedFolder();
+    }];
+}
+
 int main(void) {
     @autoreleasepool {
         lastChange = NSPasteboard.generalPasteboard.changeCount;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ followDevice(); });
         keepMounted();
+        startSharedFolderWatcher();
         [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer) { (void)timer; checkClipboard(); }];
         [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *timer) { (void)timer; keepMounted(); }];
         [NSRunLoop.mainRunLoop run];
