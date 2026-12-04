@@ -26,13 +26,22 @@ env:
 
 jobs:
   build:
-    # Xcode 27 image (arm64, GA since Oct 2026). Plain `xcode-27` is a standard
-    # runner, so it's free on public repos; `xcode-27-xlarge` is a paid larger
-    # runner. Table: https://github.com/actions/runner-images#available-images
-    runs-on: xcode-27
+    # macOS 26 image with Xcode 26.6 pinned. Do NOT move back to `xcode-27`:
+    # Xcode 27.1's iOS 27.1 SDK is missing Foundation/NSURLHandle.h while its
+    # NSURL.h still imports it, so the app build dies with
+    # "fatal error: 'Foundation/NSURLHandle.h' file not found" — verified by
+    # control run #3 on upstream main, which failed identically. macos-26 is a
+    # standard runner, free on public repos like xcode-27 was.
+    # Table: https://github.com/actions/runner-images#available-images
+    runs-on: macos-26
     timeout-minutes: 120
 
     steps:
+      - name: Select Xcode 26.6
+        run: |
+          sudo xcode-select -s /Applications/Xcode_26.6.app
+          xcodebuild -version
+
       - name: Check out Henge (this fork)
         uses: actions/checkout@v4
         with:
