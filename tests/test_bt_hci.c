@@ -84,24 +84,24 @@ int main(void) {
     size_t plen, dlen;
     const uint8_t *f;
     /* Empty inputs: flags only. */
-    plen = hv_bt_adv_build(pkt, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL);
+    plen = hv_bt_adv_build(pkt, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, NULL, 0);
     CHECK(plen == 3 && pkt[0] == 2 && pkt[1] == 0x01 && pkt[2] == 0x06);
     /* 16-bit UUID 0x180D (CBUUID.data order <18 0d>) goes on the air
        little-endian: 0d 18 in an AD 0x03 field. */
     static const uint8_t uuid16_be[2] = {0x18, 0x0d};
-    plen = hv_bt_adv_build(pkt, NULL, 0, uuid16_be, 2, NULL, 0, NULL, 0, NULL);
+    plen = hv_bt_adv_build(pkt, NULL, 0, uuid16_be, 2, NULL, 0, NULL, 0, NULL, NULL, 0);
     f = adv_field(pkt, plen, 0x03, &dlen);
     CHECK(f && dlen == 2 && f[0] == 0x0d && f[1] == 0x18);
     /* A 26-byte name fills the packet exactly as a complete name. */
     static const char name26[] = "abcdefghijklmnopqrstuvwxyz";
-    plen = hv_bt_adv_build(pkt, (const uint8_t *)name26, 26, NULL, 0, NULL, 0, NULL, 0, NULL);
+    plen = hv_bt_adv_build(pkt, (const uint8_t *)name26, 26, NULL, 0, NULL, 0, NULL, 0, NULL, NULL, 0);
     CHECK(plen == 31);
     f = adv_field(pkt, plen, 0x09, &dlen);
     CHECK(f && dlen == 26 && memcmp(f, name26, 26) == 0);
     CHECK(adv_field(pkt, plen, 0x08, &dlen) == NULL);
     /* A 40-byte name is shortened to its first 26 bytes. */
     static const char name40[] = "abcdefghijklmnopqrstuvwxyz0123456789ABCD";
-    plen = hv_bt_adv_build(pkt, (const uint8_t *)name40, 40, NULL, 0, NULL, 0, NULL, 0, NULL);
+    plen = hv_bt_adv_build(pkt, (const uint8_t *)name40, 40, NULL, 0, NULL, 0, NULL, 0, NULL, NULL, 0);
     CHECK(plen == 31);
     f = adv_field(pkt, plen, 0x08, &dlen);
     CHECK(f && dlen == 26 && memcmp(f, name40, 26) == 0);
@@ -109,7 +109,7 @@ int main(void) {
     /* A 128-bit UUID (CBUUID.data order) is reversed into AD 0x07. */
     static const uint8_t uuid128_be[16] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
                                            0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
-    plen = hv_bt_adv_build(pkt, NULL, 0, NULL, 0, uuid128_be, 16, NULL, 0, NULL);
+    plen = hv_bt_adv_build(pkt, NULL, 0, NULL, 0, uuid128_be, 16, NULL, 0, NULL, NULL, 0);
     f = adv_field(pkt, plen, 0x07, &dlen);
     CHECK(f && dlen == 16 && f[0] == 0xff && f[15] == 0x00);
     /* Two 128-bit UUIDs cannot both fit: the first goes out as
@@ -118,19 +118,69 @@ int main(void) {
                                             0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
                                             0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
                                             0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10};
-    plen = hv_bt_adv_build(pkt, NULL, 0, NULL, 0, uuid128_two, 32, NULL, 0, NULL);
+    plen = hv_bt_adv_build(pkt, NULL, 0, NULL, 0, uuid128_two, 32, NULL, 0, NULL, NULL, 0);
     f = adv_field(pkt, plen, 0x06, &dlen);
     CHECK(f && dlen == 16 && f[0] == 0xff && f[15] == 0x00);
     CHECK(adv_field(pkt, plen, 0x07, &dlen) == NULL);
     /* Manufacturer data that does not fit is skipped, not truncated. */
     static const uint8_t mfr_big[27] = {0};
-    plen = hv_bt_adv_build(pkt, NULL, 0, NULL, 0, NULL, 0, mfr_big, 27, NULL);
+    plen = hv_bt_adv_build(pkt, NULL, 0, NULL, 0, NULL, 0, mfr_big, 27, NULL, NULL, 0);
     CHECK(plen == 3 && adv_field(pkt, plen, 0xff, &dlen) == NULL);
     /* TX power is carried when it fits. */
     int8_t tx = -4;
-    plen = hv_bt_adv_build(pkt, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &tx);
+    plen = hv_bt_adv_build(pkt, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &tx, NULL, 0);
     f = adv_field(pkt, plen, 0x0a, &dlen);
     CHECK(f && dlen == 1 && (int8_t)f[0] == -4);
+
+    /* Service data, 16-bit UUID: the caBLE advertisement. The phone
+       advertises service UUID 0xFFF9 (AD 0x03) plus a 20-byte
+       encrypted payload as service data (AD 0x16, UUID little-endian
+       followed by the payload). The whole thing is exactly 31 bytes:
+       3 flags + 4 UUID list + 24 service data. */
+    static const uint8_t fff9_be[2] = {0xff, 0xf9};
+    uint8_t cable[20];
+    for (int i = 0; i < 20; i++) cable[i] = (uint8_t)(0xa0 + i);
+    HvBtServiceData svc_cable = { fff9_be, 2, cable, 20 };
+    plen = hv_bt_adv_build(pkt, NULL, 0, fff9_be, 2, NULL, 0, NULL, 0,
+                           NULL, &svc_cable, 1);
+    CHECK(plen == 31);
+    f = adv_field(pkt, plen, 0x03, &dlen);
+    CHECK(f && dlen == 2 && f[0] == 0xf9 && f[1] == 0xff);
+    f = adv_field(pkt, plen, 0x16, &dlen);
+    CHECK(f && dlen == 22 && f[0] == 0xf9 && f[1] == 0xff);
+    CHECK(memcmp(f + 2, cable, 20) == 0);
+    /* TX power would push it over 31, so it is skipped and the
+       service data (which the guest needs) is kept. */
+    plen = hv_bt_adv_build(pkt, NULL, 0, fff9_be, 2, NULL, 0, NULL, 0,
+                           &tx, &svc_cable, 1);
+    CHECK(plen == 31);
+    CHECK(adv_field(pkt, plen, 0x16, &dlen) != NULL && dlen == 22);
+    CHECK(adv_field(pkt, plen, 0x0a, &dlen) == NULL);
+    /* Service data, 128-bit UUID: AD 0x21, UUID little-endian. */
+    static const uint8_t uuid128_svc_be[16] = {
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+        0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff };
+    static const uint8_t svc128_data[4] = {0xde, 0xad, 0xbe, 0xef};
+    HvBtServiceData svc128 = { uuid128_svc_be, 16, svc128_data, 4 };
+    plen = hv_bt_adv_build(pkt, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                           NULL, &svc128, 1);
+    f = adv_field(pkt, plen, 0x21, &dlen);
+    CHECK(f && dlen == 20 && f[0] == 0xff && f[15] == 0x00);
+    CHECK(memcmp(f + 16, svc128_data, 4) == 0);
+    /* Service data that does not fit is skipped, not truncated. */
+    static const uint8_t big_svc[28] = {0};
+    HvBtServiceData svc_big = { fff9_be, 2, big_svc, 28 };
+    plen = hv_bt_adv_build(pkt, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                           NULL, &svc_big, 1);
+    CHECK(plen == 3 && adv_field(pkt, plen, 0x16, &dlen) == NULL);
+    /* A service-data entry whose UUID is neither 2 nor 16 bytes is
+       skipped. */
+    static const uint8_t uuid4_be[4] = {0x01, 0x02, 0x03, 0x04};
+    HvBtServiceData svc_bad = { uuid4_be, 4, svc128_data, 4 };
+    plen = hv_bt_adv_build(pkt, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
+                           NULL, &svc_bad, 1);
+    CHECK(plen == 3 && adv_field(pkt, plen, 0x16, &dlen) == NULL
+          && adv_field(pkt, plen, 0x21, &dlen) == NULL);
 
     static const uint8_t addr[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x02};
     HvBtHci *b = hv_bt_hci_create(addr);

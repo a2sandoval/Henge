@@ -34,6 +34,16 @@ half (native AirDrop) is not a matter of adding one more device.
     carried (AD `0x07`, or `0x06` when only a prefix fits). Service
     UUIDs are stored little-endian on the air; the 16-bit UUIDs used
     to go out byte-reversed (`CBUUID.data` is big-endian).
+  - Discovery reports carry service data (AD `0x16` for a 16-bit
+    service UUID, `0x21` for 128-bit), UUID little-endian with the
+    payload after it. This is the field the passkey hybrid flow
+    needs (see below): the phone's `0xFFF9` advertisement carries
+    its 20-byte encrypted payload as service data, and without it
+    the guest sees the UUID but cannot decrypt the advertisement.
+    The builder gives service data priority over manufacturer data
+    and TX power (a TX power field that would push the packet over
+    31 bytes is skipped instead); a long name can still crowd it
+    out, since the name shortens to fill the space left.
 - The controller answers the guest's full init sequence: Set Event
   Mask, Host Buffer Size, Set Event Filter, Read Local Extended
   Features, Read/Write LE Host Supported, Set Event Mask Page 2, and
@@ -64,6 +74,78 @@ half (native AirDrop) is not a matter of adding one more device.
   (at most once a second) with the running total. `hv_bt_hci_stats()`
   returns the counters (commands, events sent/dropped, ACL out/dropped)
   for a future debug screen; there is no UI for them yet.
+
+## Passkeys: the hybrid (caBLE) transport
+
+This is the flow that was stuck, and the correction to an earlier
+assumption in this document. The guest Mac shows a passkey QR code,
+the phone scans it, and the phone then stays on "scanning" until
+something on the Mac side answers. The earlier working assumption
+was that the phone connects to the Mac over BLE and the two exchange
+a GATT handshake -- the original Google caBLE v1 flow (2017-2019),
+which does need a GATT connection and an ATT layer. That is not what
+a 2026 macOS (26.6.2) Safari/Chrome QR flow does. The modern hybrid
+transport (CTAP 2.2 §11.5, Proposed Standard July 2025) uses BLE
+only as a proximity oracle, and no GATT connection or ATT at all:
+
+1. The Mac shows a `FIDO:/` QR: a CBOR map with a compressed P-256
+   public key, a 16-byte QR secret, and the tunnel-server domains.
+2. The phone scans the QR, derives keys from the QR secret, and
+   broadcasts an encrypted 20-byte advertisement under service UUID
+   `0xFFF9` -- flags, the UUID in an AD `0x03` field, and the 20
+   encrypted bytes as service data in an AD `0x16` field (31 bytes
+   total, exactly a legacy packet).
+3. The Mac, scanning for `0xFFF9`, decrypts the advertisement to get
+   a connection nonce, a routing ID, and a tunnel server ID.
+4. Both devices join a WebSocket tunnel (`wss://cable.ua5v.com` or
+   `wss://cable.auth.com`); a Noise handshake secures it and CTAP
+   runs inside it. No authentication data flows over BLE.
+
+So the guest Mac is the BLE *central* (scanner) here and the phone
+is the BLE *peripheral* (advertiser) -- the reverse of the v1
+framing. The bridge already delivered the `0xFFF9` service UUID to
+the guest, but it dropped the service data: `bt_adv_data_from_
+dictionary` never read `CBAdvertisementDataServiceDataKey`, and
+`hv_bt_adv_build` had no service-data parameter. The guest's
+bluetoothd therefore saw the advertisement but could not decrypt
+it, could not get the nonce/routing ID/tunnel ID, and could not
+join the tunnel -- which is exactly the observed symptom (the phone
+stays on "scanning", waiting for the Mac to connect to the tunnel).
+The fix carries service data through the discovery direction
+(`devices/bt_adv.{c,h}`, `ios/Henge/Native/henge-bt.m`); the
+caBLE-shaped advertisement (flags + `0xFFF9` + 20-byte service data)
+is covered by a test in `tests/test_bt_hci.c` and fits in 31 bytes.
+
+What this does *not* need, and therefore was *not* built: an
+incoming LE connection, a GATT server, or an ATT proxy. Those belong
+to the obsolete v1 flow. The guest's advertising direction does not
+carry service data either (CoreBluetooth's `startAdvertising`
+honours only the local name and service UUIDs, so the bridge would
+have nowhere to put it) -- but the guest is the scanner in this
+flow, so that does not matter. CTAP 2.3 (February 2026) adds BLE as
+an *optional* data channel beside WebSockets; the QR data-channels
+key is absent in the usual flow, so WebSockets is the channel, and
+even the BLE data channel is an L2CAP channel, not ATT on fixed
+channel 4. The FIDO BLE service (`0xFFFD`, characteristics
+`F1D0FFF1`/`F1D0FFF2`/`F1D0FFF3`/`00002A28`) is a different thing
+again -- the CTAP-over-BLE transport for roaming authenticators
+(BLE security keys), not the hybrid QR flow.
+
+On-device check (not yet done): install a build with the fix on
+the iPad, start the guest Mac, open a passkey sign-in that shows
+the QR code, scan it with the phone, and confirm the phone leaves
+the "scanning" state and the sign-in completes. Confirm the guest
+sees the `0xFFF9` advertisement with its service data
+(`HV_XHCI_LOG=1` plus the guest's
+`log show --predicate 'process == "bluetoothd"'`), and that
+existing Bluetooth (discovery both ways, snapshot replug) still
+works. Two open questions ride on that test: whether the guest's
+bluetoothd, once it has the service data, completes the tunnel join
+through the guest's virtio Ethernet network (it should -- the
+tunnel is over the internet -- but it is unverified), and whether
+the 1-second per-peripheral rate limit in `didDiscoverPeripheral`
+delays the first `0xFFF9` report enough to matter (it should not:
+the limit is per-peripheral and the first report passes at once).
 
 ## Why a CSR8510, not a Broadcom
 
@@ -103,11 +185,16 @@ PSM credit-based channels, not ATT). So the HCI core still answers
 a Create Connection with a failed Connection Complete (Page Timeout)
 instead of pretending to connect -- connecting without ATT would be
 worse than failing, because the guest would then try to use an ACL
-handle that has no peer. Phase 2 BLE connections mean building that
-ATT proxy (peripheral table with a ~30 s TTL, strong `CBPeripheral`
-references, a synthetic-handle ATT translator), and it is probably
-only worth it for sensors (battery, heart rate); BLE HID is a dead
-end, since iOS owns HID-over-GATT itself.
+handle that has no peer. Building that ATT proxy (peripheral table
+with a ~30 s TTL, strong `CBPeripheral` references, a
+synthetic-handle ATT translator) is still the remaining work for
+BLE connections, and it is probably only worth it for sensors
+(battery, heart rate); BLE HID is a dead end, since iOS owns
+HID-over-GATT itself. It is *not* needed for passkeys: the modern
+hybrid (caBLE) flow makes no BLE connection at all (see the
+Passkeys section above), so the Page Timeout on LE Create
+Connection is no longer the passkey blocker -- the dropped service
+data was.
 
 ### Classic Bluetooth
 
@@ -293,7 +380,9 @@ On a phone, after sideloading a build from this branch:
   principle (a synthetic-address-to-`CBPeripheral` table, since
   discovery hands the bridge real `CBPeripheral` objects). The
   remaining work is the ATT proxy on L2CAP fixed channel 4, which
-  needs a new layer in the HCI core. Worth it only for sensors.
+  needs a new layer in the HCI core. Worth it only for sensors --
+  not for passkeys, which need no BLE connection (see the Passkeys
+  section).
 - Does the snapshot replug actually re-sync the guest? It is staged
   on the guest acknowledging the disconnect by clearing the
   connect-change bit; if macOS's driver handles that differently,

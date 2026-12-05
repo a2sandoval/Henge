@@ -24,6 +24,19 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* One service-data entry: the service UUID (2 or 16 bytes, CBUUID.data
+   big-endian order) and its payload. AD 0x16 (16-bit UUID) or 0x21
+   (128-bit UUID). This is the field the hybrid (caBLE) flow needs: the
+   phone's 0xFFF9 advertisement carries its 20-byte encrypted payload
+   as service data, and the guest's bluetoothd cannot decrypt the
+   advertisement without it. */
+typedef struct {
+    const uint8_t *uuid_be;
+    size_t uuid_len; /* 2 or 16; any other length is skipped */
+    const uint8_t *data;
+    size_t data_len;
+} HvBtServiceData;
+
 /* Build a legacy LE advertising packet into out (31 bytes).
  *
  *  name: UTF-8 local name, or NULL. Fits whole -> AD 0x09 (complete);
@@ -41,6 +54,13 @@
  *    does not fit (kept for the discovery direction; the advertising
  *    direction drops it before it gets here, because iOS does).
  *  tx_power: TX power level, or NULL to omit the AD 0x0a field.
+ *  svc: service-data entries, or NULL. One AD 0x16 / 0x21 field each,
+ *    UUID reversed to little-endian with the payload after it, omitted
+ *    when it does not fit. They go in after the UUID lists and before
+ *    manufacturer data and TX power, so the payload the guest needs is
+ *    not crowded out by them. A long name can still crowd service data
+ *    out (the name shortens to fill the space left) -- the caBLE
+ *    advertisement carries no name, so that case does not arise there.
  *
  * Returns the packet length, 0..31. Always starts with the Flags
  * field (0x06: LE General Discoverable, BR/EDR not supported).
@@ -49,6 +69,7 @@ size_t hv_bt_adv_build(uint8_t out[31], const uint8_t *name, size_t name_len,
                        const uint8_t *uuids16_be, size_t uuids16_len,
                        const uint8_t *uuids128_be, size_t uuids128_len,
                        const uint8_t *mfr, size_t mfr_len,
-                       const int8_t *tx_power);
+                       const int8_t *tx_power,
+                       const HvBtServiceData *svc, size_t svc_count);
 
 #endif

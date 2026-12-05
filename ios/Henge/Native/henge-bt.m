@@ -100,12 +100,36 @@ static NSData *bt_adv_data_from_dictionary(NSDictionary<NSString *, id> *adv) {
         power = (int8_t)tx.intValue;
         txp = &power;
     }
+    /* Service data (AD 0x16 / 0x21): the payload the guest needs, and
+       the field this used to drop. The hybrid (caBLE) advertisement
+       is a 16-bit service UUID (0xFFF9) plus a 20-byte encrypted
+       payload as service data; without the payload the guest sees
+       the UUID but cannot decrypt the advertisement, so the phone
+       stays stuck on "scanning". The entries point into the
+       dictionary's objects and are only read during the build below. */
+    NSDictionary<CBUUID *, NSData *> *svcData = adv[CBAdvertisementDataServiceDataKey];
+    HvBtServiceData svc[4];
+    size_t svc_count = 0;
+    if ([svcData isKindOfClass:[NSDictionary class]]) {
+        for (CBUUID *uuid in svcData) {
+            NSData *data = svcData[uuid];
+            NSData *udata = uuid.data;
+            if (![data isKindOfClass:[NSData class]] || !udata) continue;
+            if (svc_count >= sizeof svc / sizeof svc[0]) break;
+            svc[svc_count].uuid_be = udata.bytes;
+            svc[svc_count].uuid_len = udata.length;
+            svc[svc_count].data = data.bytes;
+            svc[svc_count].data_len = data.length;
+            svc_count++;
+        }
+    }
     size_t len = hv_bt_adv_build(out,
                                  nameData.bytes, nameData.length,
                                  uuid16.bytes, uuid16.length,
                                  uuid128.bytes, uuid128.length,
                                  mfr.bytes, mfr.length,
-                                 txp);
+                                 txp,
+                                 svc, svc_count);
     return [NSData dataWithBytes:out length:len];
 }
 
