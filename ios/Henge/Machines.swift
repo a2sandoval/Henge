@@ -47,6 +47,8 @@ enum GuestMemory {
         let free = (try? mac.directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
             .volumeAvailableCapacityForImportantUsage ?? 0
         let room = free > 0 ? UInt64(max(free - (2 << 30), 0)) >> 20 : UInt64.max
+        // The 60 GB held at launch for Mac apps would be all the probe sees past the JIT region: free it first.
+        henge_ios_release_high_hold_for_vm()
         let reach = henge_largest_mapping_mb()
         let ask = UInt64(mac.ramMB)
         let capped = reach > 512 ? reach - 512 : 0

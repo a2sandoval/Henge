@@ -572,6 +572,16 @@ HENGE_EXPORT int henge_ios_take_high_room(void **base, size_t *bytes)
     return n;
 }
 
+/* A Mac started by HengeVM (host/vm.c) gets the held room too. The release in henge_ios_jit_allocate is on QEMU's path, and
+   HengeVM takes the prewarmed region through henge_ios_jit_get_mapping instead, so without this the 60 GB of holds stay
+   until the process ends: only the 2.5 GB left beside the JIT region's writable view (0x7A) is free, and the engine's block
+   tables (~1.15x the JIT region) and the guest's RAM do not both fit (guest RAM: "Cannot build the machine"). Does nothing
+   once the room was handed to a Mac app. Idempotent. */
+HENGE_EXPORT void henge_ios_release_high_hold_for_vm(void)
+{
+    henge_ios_release_high_hold();
+}
+
 static HengeDualMapping henge_prewarmed;
 static bool henge_prewarm_done;
 
@@ -999,6 +1009,7 @@ HengeDualMapping henge_ios_jit_allocate(size_t bytes)
     return henge_ios_jit_allocate_real(bytes);
 }
 int henge_ios_take_high_room(void **base, size_t *bytes) { (void)base, (void)bytes; return 0; }
+void henge_ios_release_high_hold_for_vm(void) {}
 bool henge_ios_jit_prewarm(size_t bytes) { (void)bytes; return false; }
 bool henge_ios_jit_prewarm_self(size_t bytes) { (void)bytes; return false; }
 bool henge_ios_jit_reserve_bottom(size_t end) { (void)end; return true; }

@@ -89,6 +89,7 @@ static int begin_start(char *err, size_t errlen) {
         snprintf(err, errlen, "A Mac app ran in this launch. Quit Henge (swipe it away) and open it again to start a Mac.");
         return -1;
     }
+    henge_ios_release_high_hold_for_vm(); /* the room held for Mac apps is the Mac's now (Swift's GuestMemory.prepare does it first, to size the RAM) */
     pthread_rwlock_wrlock(&api_lock);
     if ((state != 0 && state != 2) || installer_session) {
         snprintf(err, errlen, "%s", installer_session
