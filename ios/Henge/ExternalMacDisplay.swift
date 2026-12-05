@@ -33,6 +33,12 @@ struct ExternalMacDisplayModifier: ViewModifier {
         let session = content
             .onAppear { LegacyExternalDisplay.shared.begin(presentation) }
             .onDisappear { LegacyExternalDisplay.shared.end(presentation) }
+        // sceneAccessory / ExternalNonInteractiveAccessory are iOS 27-only and
+        // absent from the Xcode 26 SDK, so a runtime #available check is not
+        // enough — the compiler needs this guard to skip the code entirely.
+        // (Upstream added it in 96f430a; the Nov 7 merge dropped it, which
+        // broke the build on Xcode 26.6 in CI run #12.)
+        #if compiler(>=6.3)
         if #available(iOS 27.0, *) { // the compiler requires this to call the iOS 27 sceneAccessory API
             session.sceneAccessory {
                 ExternalNonInteractiveAccessory {
@@ -42,5 +48,8 @@ struct ExternalMacDisplayModifier: ViewModifier {
         } else {
             session
         }
+        #else
+        session
+        #endif
     }
 }
