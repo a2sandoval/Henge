@@ -592,7 +592,11 @@ struct SessionView: View {
         let ram = GuestMemory.prepare(mac)
         HengeLog.log("session", "available memory \(henge_available_memory() >> 20) MB")
         guard ram >= 1024 else {
-            error = "There is not room for this Mac's memory: it needs a few GB of free storage."
+            error = GuestMemory.lastLimit == "address space"
+                ? "Henge ran out of room for this Mac's memory. Quit Henge (swipe it away) and open it again."
+                : GuestMemory.lastLimit == "storage"
+                ? "There is not room for this Mac's memory: free a few GB of storage and try again."
+                : "This Mac is set to less than 1 GB of memory. Raise it in the Mac's settings."
             return
         }
         var buffer = [CChar](repeating: 0, count: 256)

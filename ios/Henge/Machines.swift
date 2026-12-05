@@ -38,7 +38,9 @@ struct VirtualMac: Identifiable, Codable, Hashable {
 /// which is allowed once a debugger has attached (how JIT is turned on). If that is refused it uses
 /// a file beside the disk: iOS's memory limit does not count a mapped file's pages either.
 enum GuestMemory {
-    /// Points the engine at the file (it is unlinked as soon as it is open) and returns the size that fits.
+    /// Points the engine at the file (it stays linked while the Mac runs and is removed when it stops) and returns the size that fits.
+    /// lastLimit names what capped it: "setting", "storage", or "address space".
+    static var lastLimit = ""
     static func prepare(_ mac: VirtualMac) -> UInt64 {
         let file = mac.directory.appendingPathComponent("ram.tmp")
         setenv("HV_RAM_FILE", file.path, 1)
@@ -46,7 +48,10 @@ enum GuestMemory {
             .volumeAvailableCapacityForImportantUsage ?? 0
         let room = free > 0 ? UInt64(max(free - (2 << 30), 0)) >> 20 : UInt64.max
         let reach = henge_largest_mapping_mb()
-        let ram = min(UInt64(mac.ramMB), room, reach > 512 ? reach - 512 : 0) / 512 * 512
+        let ask = UInt64(mac.ramMB)
+        let capped = reach > 512 ? reach - 512 : 0
+        let ram = min(ask, room, capped) / 512 * 512
+        lastLimit = ask <= room && ask <= capped ? "setting" : (room <= capped ? "storage" : "address space")
         HengeLog.log("session", "guest RAM \(ram) MB (asked \(mac.ramMB), disk room \(room), largest mapping \(reach))")
         return ram
     }

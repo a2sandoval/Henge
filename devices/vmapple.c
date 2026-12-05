@@ -174,7 +174,11 @@ extern kern_return_t mach_memory_entry_ownership(mach_port_t entry, task_t owner
 static uint8_t *alloc_no_footprint(uint64_t size) {
     enum { CHUNK = 128u << 20, MAP_MEM_LEDGER_TAGGED_ = 0x002000, MAP_MEM_NAMED_CREATE_ = 0x020000, LEDGER_TAG_DEFAULT = 1, LEDGER_NO_FOOTPRINT = 1 };
     vm_address_t base = 0;
-    if (vm_allocate(mach_task_self(), &base, size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) return NULL;
+    kern_return_t kr0 = vm_allocate(mach_task_self(), &base, size, VM_FLAGS_ANYWHERE);
+    if (kr0 != KERN_SUCCESS) {
+        fprintf(stderr, "hengevm: guest RAM outside the footprint: vm_allocate refused: %s\n", mach_error_string(kr0));
+        return NULL;
+    }
     for (uint64_t off = 0; off < size; off += CHUNK) {
         uint64_t len = size - off < CHUNK ? size - off : CHUNK;
         memory_object_size_t got = len;
@@ -259,7 +263,9 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     /* HV_RAM_FILE: guest RAM in a file. iOS's memory limit counts anonymous
        pages and not pages of a mapped file, which it can also write out and
        drop by itself, so the guest can have more RAM than the app may hold.
-       The file is unlinked at once and goes away with the process. */
+       The file stays linked while it is mapped -- unlinking it first has
+       refused the shared mapping on this device -- and goes away with the
+       machine in hv_vmapple_destroy. */
     const char *ram_file = getenv("HV_RAM_FILE");
     b->ram = MAP_FAILED;
     if (!getenv("HV_RAM_NO_LEDGER")) {
@@ -268,15 +274,24 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     }
     if (b->ram == MAP_FAILED && ram_file && *ram_file) {
         int fd = open(ram_file, O_RDWR | O_CREAT | O_TRUNC, 0600);
-        if (fd >= 0) {
+        if (fd < 0) {
+            fprintf(stderr, "hengevm: guest RAM file %s open failed: %s; using anonymous memory\n", ram_file, strerror(errno));
+        } else if (ftruncate(fd, (off_t)ram_size) != 0) {
+            fprintf(stderr, "hengevm: guest RAM file %s ftruncate failed: %s; using anonymous memory\n", ram_file, strerror(errno));
+            close(fd);
             unlink(ram_file);
-            if (ftruncate(fd, (off_t)ram_size) == 0)
-                b->ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-            if (b->ram != MAP_FAILED) b->ram_fd = fd; /* the balloon punches holes in it */
-            else close(fd);
+        } else {
+            b->ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (b->ram != MAP_FAILED) {
+                b->ram_fd = fd; /* the balloon punches holes in it */
+                b->ram_file = strdup(ram_file);
+            } else {
+                fprintf(stderr, "hengevm: guest RAM file %s mmap failed: %s; using anonymous memory\n", ram_file, strerror(errno));
+                close(fd);
+                unlink(ram_file);
+            }
         }
-        if (b->ram == MAP_FAILED) fprintf(stderr, "hengevm: guest RAM file %s failed: %s; using anonymous memory\n", ram_file, strerror(errno));
-        else {
+        if (b->ram != MAP_FAILED) {
             fprintf(stderr, "hengevm: guest RAM (%llu MB) is backed by a file\n", (unsigned long long)(ram_size >> 20));
             if (!getenv("HV_RAM_NO_PREFAULT")) {
                 struct PrefaultArgs *a = malloc(sizeof *a);
@@ -289,7 +304,13 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     if (b->ram == MAP_FAILED) b->ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (b->ram == MAP_FAILED) return -1;
     b->rom = mmap(NULL, ROM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (b->rom == MAP_FAILED) return -1;
+    if (b->rom == MAP_FAILED) {
+        /* The machine never started: release the RAM the same way destroy would. */
+        if (b->ram && b->ram != MAP_FAILED) munmap(b->ram, b->ram_size);
+        if (b->ram_fd >= 0) close(b->ram_fd);
+        if (b->ram_file) { unlink(b->ram_file); free(b->ram_file); }
+        return -1;
+    }
     /* QEMU maps the firmware as RAM, and so do we. */
     hv_machine_add_ram(m, VMAPPLE_FIRMWARE, ROM_SIZE, b->rom, 0);
     hv_machine_add_ram(m, VMAPPLE_MEM, ram_size, b->ram, 0);
@@ -389,6 +410,7 @@ void hv_vmapple_destroy(HvVmapple *b) {
     if (b->rom && b->rom != MAP_FAILED) munmap(b->rom, ROM_SIZE);
     if (b->ram && b->ram != MAP_FAILED) munmap(b->ram, b->ram_size);
     if (b->ram_fd >= 0) close(b->ram_fd);
+    if (b->ram_file) { unlink(b->ram_file); free(b->ram_file); }
     memset(b, 0, sizeof *b);
     b->ram_fd = -1;
 }
