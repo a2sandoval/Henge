@@ -36,9 +36,13 @@ struct ExternalMacDisplayModifier: ViewModifier {
         // sceneAccessory / ExternalNonInteractiveAccessory are iOS 27-only and
         // absent from the Xcode 26 SDK, so a runtime #available check is not
         // enough — the compiler needs this guard to skip the code entirely.
-        // (Upstream added it in 96f430a; the Nov 7 merge dropped it, which
-        // broke the build on Xcode 26.6 in CI run #12.)
-        #if compiler(>=6.3)
+        // The guard keys on the compiler, which tracks the SDK: Xcode 27.x ships
+        // Swift 6.4, but Xcode 26.4-26.6 already ship Swift 6.3 (26.6 = 6.3.3)
+        // with the iOS 26.x SDK, so `compiler(>=6.3)` is true there and does NOT
+        // skip this code (upstream's 96f430a used 6.3, written when Xcode 27 was
+        // assumed to be 6.3; the Nov 7 merge then dropped the guard, which broke
+        // the Xcode 26.6 build in CI run #12).
+        #if compiler(>=6.4)
         if #available(iOS 27.0, *) { // the compiler requires this to call the iOS 27 sceneAccessory API
             session.sceneAccessory {
                 ExternalNonInteractiveAccessory {

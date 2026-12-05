@@ -130,14 +130,22 @@ static NSDictionary<NSString *, id> *bt_dictionary_from_adv_data(const uint8_t *
             if ((type == 0x08 || type == 0x09) && !dict[CBAdvertisementDataLocalNameKey]) {
                 NSString *name = [[NSString alloc] initWithBytes:data length:data_len encoding:NSUTF8StringEncoding];
                 if (name) dict[CBAdvertisementDataLocalNameKey] = name;
-            } else if (type == 0x03 || type == 0x06) {
+            } else if (type == 0x02 || type == 0x03) {
+                /* 16-bit service UUIDs (incomplete / complete list). On the air they are
+                   little-endian; CBUUID.data is big-endian (0x180D is <18 0d>), so swap.
+                   (CBUUID has no 16-bit factory: UUIDWithData: takes 2, 4 or 16 bytes.) */
                 for (uint8_t j = 0; j + 1 < data_len; j += 2) {
-                    uint16_t uuid16 = (uint16_t)(data[j] | data[j + 1] << 8);
-                    [services addObject:[CBUUID UUIDWith16Bit:uuid16]];
+                    const uint8_t be[2] = {data[j + 1], data[j]};
+                    [services addObject:[CBUUID UUIDWithData:[NSData dataWithBytes:be length:2]]];
                 }
-            } else if (type == 0x07) {
-                for (uint8_t j = 0; j + 15 < data_len; j += 16)
-                    [services addObject:[CBUUID UUIDWithData:[NSData dataWithBytes:data + j length:16]]];
+            } else if (type == 0x06 || type == 0x07) {
+                /* 128-bit service UUIDs (incomplete / complete list; hv_bt_adv_build emits 0x06
+                   when only a prefix fits). Same swap, sixteen bytes. */
+                for (uint8_t j = 0; j + 15 < data_len; j += 16) {
+                    uint8_t be[16];
+                    for (int k = 0; k < 16; k++) be[k] = data[j + 15 - k];
+                    [services addObject:[CBUUID UUIDWithData:[NSData dataWithBytes:be length:16]]];
+                }
             }
             /* Manufacturer data (0xff) is deliberately not carried over:
                startAdvertising drops it (see the note at the end of
