@@ -86,6 +86,13 @@ enum Sharing {
         }
     }
 
+    /// The device's clipboard, pasted at the Mac's cursor. Reads the pasteboard directly, so iOS asks for
+    /// paste permission the first time; the toolbar's Paste button avoids that prompt.
+    static func pasteFromDevice() {
+        guard let text = UIPasteboard.general.string, !text.isEmpty else { return }
+        paste(text)
+    }
+
     /// Text from this device, pasted at the Mac's cursor. Without the helper it is typed, as far as the keyboard can.
     static func paste(_ text: String) {
         Task { @MainActor in

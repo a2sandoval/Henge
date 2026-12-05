@@ -16,6 +16,8 @@ import UIKit
 struct Trackpad: UIViewRepresentable {
     /// Four fingers tapped together: the session shows its hidden controls.
     static let revealTap = Notification.Name("henge.trackpad.revealTap")
+    /// Three fingers tapped together: the session pastes the device's clipboard into the Mac.
+    static let pasteTap = Notification.Name("henge.trackpad.pasteTap")
 
     func makeUIView(context: Context) -> Surface { Surface() }
     func updateUIView(_ view: Surface, context: Context) {}
@@ -157,6 +159,9 @@ struct Trackpad: UIViewRepresentable {
             }
             if mostFingers >= 4, travelled < Self.tapDistance * 3, Date().timeIntervalSince(started) < Self.tapTime * 2 {
                 NotificationCenter.default.post(name: Trackpad.revealTap, object: nil)
+            }
+            if mostFingers == 3, travelled < Self.tapDistance * 3, Date().timeIntervalSince(started) < Self.tapTime * 2 {
+                NotificationCenter.default.post(name: Trackpad.pasteTap, object: nil)
             }
             StickyKeys.shared.releaseAll()
         }

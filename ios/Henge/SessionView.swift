@@ -159,6 +159,9 @@ struct SessionView: View {
                 controlsHidden = false
                 showRevealHint = false
             }
+            .onReceive(NotificationCenter.default.publisher(for: Trackpad.pasteTap)) { _ in
+                Sharing.pasteFromDevice()
+            }
             .onAppear { shown = layout.shown }
             .onChange(of: layout.shown) { shown = $0 }
         }
