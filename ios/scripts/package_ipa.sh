@@ -15,21 +15,34 @@ OUT="${HENGE_IPA_OUT:-$HOME/Desktop/Henge.ipa}" # HENGE_IPA_OUT: somewhere else 
 cd "$IOS"
 xcodegen generate >/dev/null
 DD="$IOS/build/DerivedData"
+# Before running xcodebuild, log any env vars that can poison SDK header resolution:
+echo "=== Compiler/SDK environment ==="
+env | grep -iE '^(SDKROOT|CPATH|C_INCLUDE_PATH|CPLUS_INCLUDE_PATH|OBJC_INCLUDE_PATH|CFLAGS|CXXFLAGS|LDFLAGS|DEVELOPER_DIR|TOOLCHAINS|MACOSX_DEPLOYMENT_TARGET|IPHONEOS_DEPLOYMENT_TARGET)=' || true
 mkdir -p "$IOS/build"
 xcodebuild -project Henge.xcodeproj -scheme Henge -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
     -derivedDataPath "$DD" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build > "$DD.buildlog" 2>&1 || {
     # Never package what an older build left behind.
     grep -E "error:|BUILD" "$DD.buildlog" | sort -u
-    # Diagnostic for the NSURLHandle.h stub saga: show the failing compile
-    # command and whether the compat stub path reached the compiler, so the
-    # next fix is based on evidence instead of another guess. Builds #5–#7
-    # all failed on NSURLHandle.h with the stub in place; the -I flags in
-    # the command below tell us whether the stub path was ever passed.
-    echo "==> compat mentions in build log: $(grep -c 'compat' "$DD.buildlog" || true)"
-    ERR_LINE=$(grep -n "NSURLHandle.h' file not found" "$DD.buildlog" | head -1 | cut -d: -f1)
-    if [ -n "$ERR_LINE" ]; then
-        echo "==> failing compile command (nearest CompileC above line $ERR_LINE):"
-        awk -v err="$ERR_LINE" 'NR < err && /CompileC/ {line=$0} END {print line}' "$DD.buildlog" | cut -c1-6000
+    # Diagnostic for the NSURLHandle.h stub saga (Gemini's Build #9 patch):
+    # dump the compat lines, the context around the first error, and the
+    # nearest compile/scan command above it — CompileC-only missed it in
+    # build #8, so this covers Swift/module commands too.
+    LOG="$DD.buildlog"
+    echo "=== compat mentions in build log: $(grep -c 'compat' "$LOG" || true) ==="
+    grep -n 'compat' "$LOG" | head -n 30 || true
+
+    ERR_LINE=$(grep -n "NSURLHandle\.h" "$LOG" | head -n 1 | cut -d: -f1)
+    echo "=== First NSURLHandle.h error at line: ${ERR_LINE:-none} ==="
+    if [[ -n "$ERR_LINE" ]]; then
+      START=$(( ERR_LINE > 60 ? ERR_LINE - 60 : 1 ))
+      END=$(( ERR_LINE + 25 ))
+      echo "=== Context lines ${START}..${END} ==="
+      sed -n "${START},${END}p" "$LOG"
+
+      echo "=== Nearest compile/scan command above error ==="
+      sed -n "1,${ERR_LINE}p" "$LOG" \
+        | grep -nE '^(CompileC|CompileSwift|CompileSwiftSources|SwiftCompile|SwiftDriver|ScanDependencies|PrecompileModule) ' \
+        | tail -n 5 || true
     fi
     echo "==> the build failed; nothing packaged" >&2
     exit 1
