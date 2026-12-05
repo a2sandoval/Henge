@@ -22,9 +22,12 @@ settings:
     # Compatibility stub for the iOS 26/27 SDKs (see ios/compat/...): Xcode 26.6
     # and 27.1 both ship an NSURL.h that imports Foundation/NSURLHandle.h, but
     # the header itself was removed from the SDK, so any file importing
-    # Foundation fails to compile. The stub framework supplies only that one
-    # header; every other Foundation header still comes from the SDK.
-    FRAMEWORK_SEARCH_PATHS:
+    # Foundation fails to compile. The stub is a plain directory, NOT a
+    # .framework: a stub Foundation.framework shadows the real framework and
+    # breaks every other Foundation header (build #5). As a plain directory on
+    # the header search path, only the one missing header resolves here and
+    # everything else still comes from the SDK.
+    HEADER_SEARCH_PATHS:
       - "$(inherited)"
       - "$(SRCROOT)/compat"
 
