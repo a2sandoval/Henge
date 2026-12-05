@@ -68,9 +68,15 @@ targets:
           - "$(inherited)"
           - "@executable_path/Frameworks"
         HEADER_SEARCH_PATHS:
+          - "$(inherited)"
           - "$(SRCROOT)/../core"
           - "$(SRCROOT)/../host"
           - "$(SRCROOT)/../devices"
+          # iOS 26/27 SDK compat stub (ios/compat/): NSURL.h still imports
+          # NSURLHandle.h, which the SDK removed. Target-level settings
+          # replace project-level ones, so this must be listed here — the
+          # project-level value alone never reached the compiler (build #6).
+          - "$(SRCROOT)/compat"
         LIBRARY_SEARCH_PATHS:
           - "$(inherited)"
           - "$(SRCROOT)/../build/ios"
