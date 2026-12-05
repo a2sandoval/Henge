@@ -20,6 +20,17 @@ xcodebuild -project Henge.xcodeproj -scheme Henge -configuration Release -sdk ip
     -derivedDataPath "$DD" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build > "$DD.buildlog" 2>&1 || {
     # Never package what an older build left behind.
     grep -E "error:|BUILD" "$DD.buildlog" | sort -u
+    # Diagnostic for the NSURLHandle.h stub saga: show the failing compile
+    # command and whether the compat stub path reached the compiler, so the
+    # next fix is based on evidence instead of another guess. Builds #5–#7
+    # all failed on NSURLHandle.h with the stub in place; the -I flags in
+    # the command below tell us whether the stub path was ever passed.
+    echo "==> compat mentions in build log: $(grep -c 'compat' "$DD.buildlog" || true)"
+    ERR_LINE=$(grep -n "NSURLHandle.h' file not found" "$DD.buildlog" | head -1 | cut -d: -f1)
+    if [ -n "$ERR_LINE" ]; then
+        echo "==> failing compile command (nearest CompileC above line $ERR_LINE):"
+        awk -v err="$ERR_LINE" 'NR < err && /CompileC/ {line=$0} END {print line}' "$DD.buildlog" | cut -c1-6000
+    fi
     echo "==> the build failed; nothing packaged" >&2
     exit 1
 }
