@@ -109,6 +109,13 @@ jobs:
       - name: Package Henge.ipa
         working-directory: Henge
         run: zsh ios/scripts/package_ipa.sh
+      - name: Upload build log on failure
+        if: failure()
+       uses: actions/upload-artifact@v4
+       with:
+        name: derived-data-buildlog
+         path: Henge/ios/build/DerivedData.buildlog
+          if-no-files-found: warn
 
       - name: Upload Henge.ipa
         uses: actions/upload-artifact@v4
