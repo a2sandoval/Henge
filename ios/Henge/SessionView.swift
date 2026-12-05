@@ -355,7 +355,7 @@ struct SessionView: View {
         }
         .labelStyle(.iconOnly)
         .buttonBorderShape(.circle)
-        .tint(Desk.raised)
+        .tint(Desk.text)
     }
 
     /// Hides the session's controls; four fingers on the screen bring them back. The first few times say so.
