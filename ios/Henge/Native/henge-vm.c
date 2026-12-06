@@ -1,4 +1,5 @@
 #include "pvg_lite.h"
+#include "audio_mac.h"
 #include "share.h"
 #include "net_slirp.h"
 #include <sys/mman.h>
@@ -399,6 +400,16 @@ long henge_share_agent_seen(void) { return hv_share_agent_seen(); }
 
 void henge_vm_set_display(uint32_t width, uint32_t height) { hv_pvg_lite_set_mode(width, height); }
 void henge_vm_set_display_mm(uint32_t width_mm, uint32_t height_mm) { hv_pvg_lite_set_size_mm(width_mm, height_mm); }
+void henge_vm_resize_display(uint32_t width, uint32_t height, uint32_t width_mm, uint32_t height_mm, uint32_t refresh_hz) {
+    if (!lock_running()) {
+        hv_pvg_lite_set_mode(width, height);
+        hv_pvg_lite_set_size_mm(width_mm, height_mm);
+        return;
+    }
+    hv_pvg_lite_hotplug_mode(hv_vm_board()->pvg, width, height, width_mm, height_mm, refresh_hz);
+    pthread_rwlock_unlock(&api_lock);
+}
+void henge_vm_audio_reconfigure(void) { hv_audio_reconfigure(); }
 
 void henge_vm_key(uint16_t code, int down) {
     if (!lock_running()) return;

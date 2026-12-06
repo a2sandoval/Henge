@@ -510,6 +510,11 @@ static void save_devices(W *w, HvVmapple *b) {
         uint64_t wc[4] = {atomic_load(&d->written), atomic_load(&d->consumed), d->underruns, d->xfers};
         w_section(w, VSND, wc, sizeof wc);
         w_section(w, VSND, RANGE(d, pending, ptail));
+        w_section(w, VSND, RANGE(d, cap_channels, cap_running));
+        w_section(w, VSND, d->cap_ring, HV_VSND_RING);
+        uint64_t cwc[4] = {atomic_load(&d->cap_written), atomic_load(&d->cap_consumed), d->cap_overruns, d->cap_xfers};
+        w_section(w, VSND, cwc, sizeof cwc);
+        w_section(w, VSND, RANGE(d, cap_pending, cap_ptail));
     }
     if (b->balloon) {
         save_virtio(w, VBAL, &b->balloon->vio);
@@ -564,12 +569,16 @@ static int load_devices(R *r, HvVmapple *b, void **display, uint64_t *display_le
     if (b->net && load_virtio(r, VNET, &b->net->vio)) return -1;
     if (b->snd) {
         HvVirtioSnd *d = b->snd;
-        uint64_t wc[4];
+        uint64_t wc[4], cwc[4];
         if (load_virtio(r, VSND, &d->vio) || R_RANGE(r, VSND, d, channels, running) || r_section(r, VSND, d->ring, HV_VSND_RING) ||
-            r_section(r, VSND, wc, sizeof wc) || R_RANGE(r, VSND, d, pending, ptail))
+            r_section(r, VSND, wc, sizeof wc) || R_RANGE(r, VSND, d, pending, ptail) ||
+            R_RANGE(r, VSND, d, cap_channels, cap_running) || r_section(r, VSND, d->cap_ring, HV_VSND_RING) ||
+            r_section(r, VSND, cwc, sizeof cwc) || R_RANGE(r, VSND, d, cap_pending, cap_ptail))
             return -1;
         atomic_store(&d->written, wc[0]), atomic_store(&d->consumed, wc[1]);
         d->underruns = wc[2], d->xfers = wc[3];
+        atomic_store(&d->cap_written, cwc[0]), atomic_store(&d->cap_consumed, cwc[1]);
+        d->cap_overruns = cwc[2], d->cap_xfers = cwc[3];
     }
     if (b->balloon && (load_virtio(r, VBAL, &b->balloon->vio) || R_RANGE(r, VBAL, b->balloon, target, told_pattern))) return -1;
     HvVirtioInput *in[2] = {b->keyboard, b->mouse};

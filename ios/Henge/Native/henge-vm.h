@@ -85,6 +85,10 @@ void henge_vm_set_display(uint32_t width, uint32_t height);
 void henge_vm_set_identity(const char *soc_name, const char *product_name, const char *model_id);
 /* The panel's physical size; 0, 0 for the default (a ~122 ppi, 1x screen). Before boot. */
 void henge_vm_set_display_mm(uint32_t width_mm, uint32_t height_mm);
+/* Live display mode hot-switch while macOS is running (e.g. external monitor or Stage Manager resize). */
+void henge_vm_resize_display(uint32_t width, uint32_t height, uint32_t width_mm, uint32_t height_mm, uint32_t refresh_hz);
+/* Rebuild active CoreAudio output/capture units after an iOS audio route change or interruption. */
+void henge_vm_audio_reconfigure(void);
 void henge_vm_key(uint16_t code, int down);
 void henge_vm_key_hid(uint8_t usage, int down); /* a hardware keyboard: iOS gives each key's HID usage */
 void henge_vm_mouse_move(int dx, int dy);

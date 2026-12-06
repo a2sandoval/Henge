@@ -125,15 +125,38 @@ private struct GPUScreen: UIViewRepresentable {
             attachIfReady()
         }
 
+        private func currentMetrics() -> DisplayMetrics? {
+            guard let screen = window?.screen, bounds.width > 0, bounds.height > 0 else { return nil }
+            let scale = max(screen.scale, 1)
+            let rawW = Int((bounds.width * scale).rounded())
+            let rawH = Int((bounds.height * scale).rounded())
+            let w = UInt32(min(max(rawW & ~1, 640), 3840))
+            let h = UInt32(min(max(rawH & ~1, 480), 2160))
+            // Cap the hotplug refresh at the user's HV_HZ setting (default 60):
+            // the screen maximum is 120 Hz on ProMotion, and taking it would
+            // silently override the 60 Hz default (120 Hz halves the CPU left
+            // for apps). Mirrors EngineTuning.apply()'s [30, 120] check.
+            let hzSetting = UserDefaults.standard.integer(forKey: EngineTuning.refreshKey)
+            let hzCap = [30, 120].contains(hzSetting) ? hzSetting : 60
+            let hz = UInt32(min(max(screen.maximumFramesPerSecond, 60), hzCap))
+            // Keep Retina HiDPI physical sizing on the built-in panel; external
+            // monitors pass mm=0 (the 400 mm default on the C side).
+            let mmW: UInt32 = role == .device ? UInt32(Device.retinaMM.width) : 0
+            let mmH: UInt32 = role == .device ? UInt32(Device.retinaMM.height) : 0
+            return DisplayMetrics(pixelWidth: w, pixelHeight: h, widthMM: mmW, heightMM: mmH, refreshHz: hz)
+        }
+
         private func attachIfReady() {
             guard window != nil, bounds.width > 0, bounds.height > 0,
                   let metal = layer as? CAMetalLayer else { return }
+            let m = currentMetrics()
             if !attached {
                 attached = true
                 lastSize = bounds.size
-                display.connect(id, layer: metal, role: role)
+                display.connect(id, layer: metal, role: role, metrics: m)
             } else if lastSize != bounds.size {
                 lastSize = bounds.size
+                if let m { display.updateMetrics(id, metrics: m) }
                 display.refresh(id)
             }
         }

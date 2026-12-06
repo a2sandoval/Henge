@@ -26,9 +26,11 @@
 #define HV_VSND_RATE_48000 7
 
 typedef struct HvVirtioSndBackend {
-    /* Called on the CPU thread. Return 0 if the host can play this. */
+    /* Called on the CPU thread. Return 0 if the host can play/capture this. */
     int (*start)(void *opaque, unsigned channels, unsigned format, unsigned rate_hz);
     void (*stop)(void *opaque);
+    int (*start_capture)(void *opaque, unsigned channels, unsigned format, unsigned rate_hz);
+    void (*stop_capture)(void *opaque);
     void *opaque;
 } HvVirtioSndBackend;
 
@@ -48,13 +50,25 @@ typedef struct HvVirtioSnd {
     uint64_t pending_end[HV_VSND_PENDING]; /* `written` after this buffer's data */
     uint32_t phead, pcopy, ptail; /* pcopy: next one whose audio is not yet in the ring */
     uint64_t underruns, xfers;
+    /* capture stream (stream 1) parameters and ring (written by backend, read by CPU thread) */
+    unsigned cap_channels, cap_format, cap_rate, cap_frame_bytes, cap_rate_hz;
+    uint32_t cap_buffer_bytes, cap_period_bytes;
+    int cap_prepared, cap_running;
+    uint8_t *cap_ring;
+    _Atomic uint64_t cap_written, cap_consumed;
+    uint64_t cap_clock_start_ns, cap_clock_start_written; /* no backend: wall-clock silence */
+    HvVirtqElem cap_pending[HV_VSND_PENDING];
+    uint32_t cap_phead, cap_ptail;
+    uint64_t cap_overruns, cap_xfers;
 } HvVirtioSnd;
 
 HvVirtioSnd *hv_virtio_snd_create(HvMachine *m, HvPcie *bus);
-/* CPU thread, each tick: return played buffers to the guest. */
+/* CPU thread, each tick: return played buffers and fill capture buffers. */
 void hv_virtio_snd_poll(HvVirtioSnd *d);
 void hv_virtio_snd_resume(HvVirtioSnd *d);
-/* Backend thread: take up to `len` bytes of PCM; the rest of `buf` is silence. Returns bytes taken. */
+/* Backend thread: take up to `len` bytes of playback PCM; the rest of `buf` is silence. */
 uint32_t hv_virtio_snd_pull(HvVirtioSnd *d, void *buf, uint32_t len);
+/* Backend thread: push up to `len` bytes of captured microphone PCM into stream 1's ring. */
+uint32_t hv_virtio_snd_push(HvVirtioSnd *d, const void *buf, uint32_t len);
 
 #endif

@@ -90,6 +90,10 @@ struct HvPvgLite {
     int metal_tried;
     uint32_t stamps_pending; /* channels Metal finished, for the next poll */
     uint64_t vblanks;        /* refresh events sent (HV_PVG_VBLANK) */
+    uint32_t mode_seq;       /* increments on every mode list update sent to macOS */
+    uint32_t display_hz;     /* active refresh rate for mode list and VBlank pacing */
+    _Atomic int mode_dirty;  /* host requested a live display mode hot-switch */
+    _Atomic uint32_t pending_w, pending_h, pending_mm_w, pending_mm_h, pending_hz;
 };
 
 /* What the guest's GetDeviceInfo asks for: key, value pairs, as the framework
@@ -172,6 +176,55 @@ void hv_pvg_lite_set_mode(uint32_t width, uint32_t height) {
     display_h = height;
 }
 
+static uint32_t default_refresh_hz(void) {
+    const char *hz = getenv("HV_HZ");
+    return hz && atoi(hz) > 0 ? (uint32_t)atoi(hz) : 60;
+}
+
+static void display_write_mode(HvPvgLite *p, uint8_t *d, uint32_t w, uint32_t h, uint32_t mm_w, uint32_t mm_h,
+                               uint32_t hz, int initial) {
+#define PUT32(off, v) (*(uint32_t *)(d + (off)) = (uint32_t)(v))
+#define PUTF(off, v) (*(float *)(d + (off)) = (v))
+    if (!w) w = 1920;
+    if (!h) h = 1080;
+    if (!hz) hz = default_refresh_hz();
+    p->display_hz = hz;
+    uint32_t width_mm = 400, height_mm = 400 * h / w; /* the same pixel density at any shape */
+    if (mm_w && mm_h) width_mm = mm_w, height_mm = mm_h;
+    PUT32(0x14, height_mm << 16 | width_mm);
+    PUTF(0x24, (float)width_mm);
+    PUTF(0x28, (float)height_mm);
+    PUT32(0x208, 1); /* active mode */
+    PUT32(0x210, h << 16 | w);
+    PUT32(0x214, hz << 16);
+    if (!p->mode_seq) p->mode_seq = 1;
+    else if (!initial) p->mode_seq++;
+    PUT32(0x200, p->mode_seq); /* the mode list's sequence number, which the guest acks */
+    d[0xfa9] = 1;              /* ack pending */
+    PUT32(0xfc0, 1);           /* state: told the guest, waiting for the ack */
+    if (initial) __atomic_store_n((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE);
+    else __atomic_fetch_or((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE);
+#undef PUT32
+#undef PUTF
+}
+
+void hv_pvg_lite_hotplug_mode(HvPvgLite *p, uint32_t width, uint32_t height, uint32_t width_mm, uint32_t height_mm,
+                              uint32_t refresh_hz) {
+    if (!width || !height) return;
+    display_w = width;
+    display_h = height;
+    display_mm_w = width_mm;
+    display_mm_h = height_mm;
+    if (!p) return;
+    atomic_store_explicit(&p->pending_w, width, memory_order_relaxed);
+    atomic_store_explicit(&p->pending_h, height, memory_order_relaxed);
+    atomic_store_explicit(&p->pending_mm_w, width_mm, memory_order_relaxed);
+    atomic_store_explicit(&p->pending_mm_h, height_mm, memory_order_relaxed);
+    atomic_store_explicit(&p->pending_hz, refresh_hz ? refresh_hz : default_refresh_hz(), memory_order_relaxed);
+    atomic_store_explicit(&p->mode_dirty, 1, memory_order_release);
+    hv_machine_wake(p->m);
+}
+
 static void display_set_page(HvPvgLite *p, uint64_t pa) {
     uint8_t *d = hv_phys_ptr(p->m, pa, 0x4000);
     if (!d) return;
@@ -179,31 +232,17 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
 #define PUT32(off, v) (*(uint32_t *)(d + (off)) = (uint32_t)(v))
 #define PUTF(off, v) (*(float *)(d + (off)) = (v))
     PUT32(0x00, 1);
-    uint32_t width_mm = 400, height_mm = 400 * display_h / display_w; /* the same pixel density at any shape */
-    if (display_mm_w && display_mm_h) width_mm = display_mm_w, height_mm = display_mm_h;
-    PUT32(0x14, height_mm << 16 | width_mm);
     PUT32(0x18, 0x01000100);
     PUT32(0x1c, 0x400);
     PUT32(0x20, 3);
-    PUTF(0x24, (float)width_mm);
-    PUTF(0x28, (float)height_mm);
-    PUT32(0x208, 1); /* one mode: */
-    PUT32(0x210, display_h << 16 | display_w);
-    {   /* m4 fork: 120 Hz on ProMotion (HV_HZ), so WindowServer animates at the panel's rate */
-        const char *hz = getenv("HV_HZ");
-        uint32_t r = hz && atoi(hz) > 0 ? (uint32_t)atoi(hz) : 60;
-        PUT32(0x214, r << 16);
-    }
     PUTF(0xa10, 1.0f); /* identity colour matrix */
     PUTF(0xa24, 1.0f);
     PUTF(0xa38, 1.0f);
     d[0xa73] = 1;
-    PUT32(0x200, 1); /* the mode list's sequence number, which the guest acks */
-    d[0xfa9] = 1;    /* ack pending */
-    PUT32(0xfc0, 1); /* state: told the guest, waiting for the ack */
-    __atomic_store_n((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE); /* mode change: read when the guest sets its mask */
 #undef PUT32
 #undef PUTF
+    p->mode_seq = 1;
+    display_write_mode(p, d, display_w, display_h, display_mm_w, display_mm_h, default_refresh_hz(), 1);
 }
 
 static void display_ack(HvPvgLite *p, uint32_t seq) {
@@ -713,15 +752,14 @@ static void do_mapper(HvPvgLite *p) {
    draws. Sent at the mode's rate while asked for. */
 static void vblank(HvPvgLite *p) {
     static int on = -1;
-    static uint64_t period, next;
+    static uint64_t next;
     if (on < 0) {
         const char *vb = getenv("HV_PVG_VBLANK");
         on = vb ? atoi(vb) : 1; /* phase-locked VBlank on by default for smooth scroll/animation pacing */
-        const char *hz = getenv("HV_HZ");
-        uint64_t r = hz && atoi(hz) > 0 ? (uint64_t)atoi(hz) : 60;
-        period = 24000000ull / r; /* host counter ticks (24 MHz) */
     }
     if (!on || !p->display_pa) return;
+    uint64_t r = p->display_hz ? p->display_hz : default_refresh_hz();
+    uint64_t period = 24000000ull / r; /* host counter ticks (24 MHz) */
     uint8_t *d = hv_phys_ptr(p->m, p->display_pa, 0x4000);
     if (!d || !(__atomic_load_n((uint32_t *)(d + 0x104), __ATOMIC_ACQUIRE) & 8)) return;
     uint64_t now = mach_absolute_time();
@@ -733,8 +771,27 @@ static void vblank(HvPvgLite *p) {
     hv_gicv3_pend(p->gic, p->gfx_irq);
 }
 
+static void apply_pending_mode(HvPvgLite *p) {
+    if (!p->display_pa || !atomic_load_explicit(&p->mode_dirty, memory_order_acquire)) return;
+    uint8_t *d = hv_phys_ptr(p->m, p->display_pa, 0x4000);
+    if (!d || d[0xfa9]) return; /* wait until the guest acks the previous mode change */
+    if (!atomic_exchange_explicit(&p->mode_dirty, 0, memory_order_acq_rel)) return;
+    uint32_t w = atomic_load_explicit(&p->pending_w, memory_order_relaxed);
+    uint32_t h = atomic_load_explicit(&p->pending_h, memory_order_relaxed);
+    uint32_t mm_w = atomic_load_explicit(&p->pending_mm_w, memory_order_relaxed);
+    uint32_t mm_h = atomic_load_explicit(&p->pending_mm_h, memory_order_relaxed);
+    uint32_t hz = atomic_load_explicit(&p->pending_hz, memory_order_relaxed);
+    display_write_mode(p, d, w, h, mm_w, mm_h, hz, 0);
+    hv_gicv3_pend(p->gic, p->gfx_irq);
+    if (p->m->ncpus == 1) hv_machine_wake(p->m);
+    if (p->log)
+        fprintf(stderr, "hengevm: pvg-lite: hotplug mode %ux%u @ %u Hz (%ux%u mm, seq %u)\n", w, h, hz, mm_w, mm_h,
+                p->mode_seq);
+}
+
 void hv_pvg_lite_poll(HvPvgLite *p) {
     if (!p) return;
+    apply_pending_mode(p);
     vblank(p);
     uint32_t chans = p->chan_pending;
     if (chans) {
@@ -826,6 +883,7 @@ typedef struct PvgState {
     uint32_t root_rp, status, chan_pending, draining, stamps_pending;
     int root_pending, iosfc_pending, old_driver;
     uint64_t display_pa, swaps;
+    uint32_t mode_seq, display_hz;
     uint32_t submitted[MAX_CHANNELS], barrier_waits[MAX_CHANNELS];
     uint32_t task_root[512];
     uint64_t task_objects[512], task_placement[512];
@@ -841,6 +899,7 @@ size_t hv_pvg_lite_state(HvPvgLite *p, void *out, size_t cap) {
     s->draining = p->draining, s->stamps_pending = p->stamps_pending;
     s->root_pending = p->root_pending, s->iosfc_pending = p->iosfc_pending, s->old_driver = p->old_driver;
     s->display_pa = p->display_pa, s->swaps = p->swaps;
+    s->mode_seq = p->mode_seq, s->display_hz = p->display_hz;
     memcpy(s->submitted, p->submitted, sizeof s->submitted);
     memcpy(s->barrier_waits, p->barrier_waits, sizeof s->barrier_waits);
     memcpy(s->task_root, p->task_root, sizeof s->task_root);
@@ -858,6 +917,7 @@ int hv_pvg_lite_set_state(HvPvgLite *p, const void *in, size_t len) {
     p->draining = s->draining, p->stamps_pending = s->stamps_pending;
     p->root_pending = s->root_pending, p->iosfc_pending = s->iosfc_pending, p->old_driver = s->old_driver;
     p->display_pa = s->display_pa, p->swaps = s->swaps;
+    p->mode_seq = s->mode_seq, p->display_hz = s->display_hz;
     memcpy(p->submitted, s->submitted, sizeof s->submitted);
     memcpy(p->barrier_waits, s->barrier_waits, sizeof s->barrier_waits);
     memcpy(p->task_root, s->task_root, sizeof s->task_root);
