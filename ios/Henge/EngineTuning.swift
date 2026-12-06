@@ -10,12 +10,13 @@ enum EngineTuning {
     static let fastFlushKey = "henge.perf.fastFlush"
 
     static let defaults: [String: String] = [
-        // 60, not 120: every frame macOS draws is emulated and replayed, so 120 Hz
-        // halves the CPU left for apps for animation few will notice.
+        // 60 Hz default (set 120 Hz in Settings on M5 iPad Pro / ProMotion when desired).
         "HV_HZ": "60",         // the refresh rate macOS is told its display has
-        "HV_WFI_SPIN": "0",    // microseconds an idle CPU watches for work before sleeping
+        "HV_WFI_SPIN": "50",   // microseconds an idle CPU watches in hardware WFE before sleeping
         "HV_FLUSH": "2",       // disk flush: F_BARRIERFSYNC, ordered but without a full fsync
-        "HV_STATS": "10",      // seconds between engine stats lines in the log; 0 = off
+        "HV_STATS": "0",       // off by default: avoids per-block stats walks and 2M-bucket hash scans
+        "HV_HOIST_CHECK": "1", // hoist loop exit_req checks for 1 taken branch per iteration
+        "HV_PVG_VBLANK": "1",  // phase-locked VBlank pacing for smooth WindowServer animations & scroll inertia
     ]
 
     static func apply() {
@@ -23,7 +24,8 @@ enum EngineTuning {
         let d = UserDefaults.standard
         if [30, 120].contains(d.integer(forKey: refreshKey)) { env["HV_HZ"] = String(d.integer(forKey: refreshKey)) }
         if d.bool(forKey: superblocksKey) { env["HV_SUPERBLOCKS"] = "1" } else { unsetenv("HV_SUPERBLOCKS") }
-        if d.bool(forKey: wfiSpinKey) { env["HV_WFI_SPIN"] = "50" }
+        if d.object(forKey: wfiSpinKey) as? Bool == false { env["HV_WFI_SPIN"] = "0" }
+        else if d.bool(forKey: wfiSpinKey) { env["HV_WFI_SPIN"] = "50" }
         if d.object(forKey: fastFlushKey) as? Bool == false { env["HV_FLUSH"] = "0" }
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         // GPU command trace: on while Documents/trace-on exists (it is checked every frame, so it can be toggled live).

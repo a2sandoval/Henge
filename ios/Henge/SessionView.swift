@@ -658,16 +658,21 @@ struct SessionView: View {
                 try? await Task.sleep(nanoseconds: 100_000_000)
                 continue
             }
-            cpusOn = henge_vm_cpus_on()
-            userCode = userCode || henge_vm_guest_el0() != 0
             let now = Date(), blocks = henge_vm_blocks()
-            blocksPerSecond = Double(blocks &- lastBlocks) / max(now.timeIntervalSince(lastTime), 0.001)
+            let currentBPS = Double(blocks &- lastBlocks) / max(now.timeIntervalSince(lastTime), 0.001)
             lastBlocks = blocks
             lastTime = now
-            framesOut = henge_vm_net_frames(1)
-            framesIn = henge_vm_net_frames(0)
-            helperRunning = Sharing.helperRunning
-            log = Array(HengeLog.recentLines(200))
+            // Only mutate diagnostic @State (and copy 200 log lines) when the Details sheet is open
+            // or every 10s for perf logging, avoiding 1 Hz SwiftUI body diffs during active scrolling.
+            if showDetails {
+                cpusOn = henge_vm_cpus_on()
+                userCode = userCode || henge_vm_guest_el0() != 0
+                blocksPerSecond = currentBPS
+                framesOut = henge_vm_net_frames(1)
+                framesIn = henge_vm_net_frames(0)
+                helperRunning = Sharing.helperRunning
+                log = Array(HengeLog.recentLines(200))
+            }
             let heat = ProcessInfo.processInfo.thermalState
             if heat.rawValue != thermalState.rawValue {
                 thermalState = heat
@@ -691,8 +696,9 @@ struct SessionView: View {
             tick += 1
             if tick % 10 == 0 {
                 let gpuFrames = henge_vm_gpu_frames()
-                HengeLog.log("perf", "blocks/s \(String(format: "%.0f", blocksPerSecond)), GPU frames/10s \(gpuFrames &- lastGPUFrames), "
-                             + "network tx \(framesOut), rx \(framesIn), dns \(henge_vm_dns(0)) answered \(henge_vm_dns(2)) unanswered, "
+                let tx = henge_vm_net_frames(1), rx = henge_vm_net_frames(0)
+                HengeLog.log("perf", "blocks/s \(String(format: "%.0f", currentBPS)), GPU frames/10s \(gpuFrames &- lastGPUFrames), "
+                             + "network tx \(tx), rx \(rx), dns \(henge_vm_dns(0)) answered \(henge_vm_dns(2)) unanswered, "
                              + "thermal \(Self.thermalLabel(heat))")
                 lastGPUFrames = gpuFrames
                 JITBootstrap.releaseLingeringDebugger()

@@ -150,7 +150,12 @@ private struct GPUScreen: UIViewRepresentable {
         // The guest's display profile is sRGB, and the presenter writes sRGB
         // values. A nil colorspace skips matching on wide-gamut iPad screens.
         metalLayer.colorspace = matchScreenColors ? Self.srgb : nil
-        view.alpha = CGFloat(min(max(brightness, 0.4), 1))
+        let clamped = CGFloat(min(max(brightness, 0.4), 1))
+        view.alpha = clamped
+        // Opaque at full brightness allows iOS CoreAnimation Direct-to-Display scanout (zero-copy, lower latency).
+        let fullBrightness = clamped >= 0.999
+        view.isOpaque = fullBrightness
+        metalLayer.isOpaque = fullBrightness
     }
 
     func makeUIView(context: Context) -> Screen {

@@ -18,20 +18,57 @@
 #include <sys/utsname.h>
 
 /* 1080p shrunk onto a phone would make a normal pointer a few dots across; an iPad's screen needs less. */
-static int cursor_scale(void) {
+static _Atomic int g_cached_cursor_scale = 0;
+static _Atomic int g_cached_cursor_sharp = 1;
+
+static void refresh_cursor_prefs(void) {
 #if TARGET_OS_IPHONE
-    NSInteger saved = [[NSUserDefaults standardUserDefaults] integerForKey:@"henge.cursor.scale"];
-    if (saved >= 1 && saved <= 3) return (int)saved;
-    static int defaultScale;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSInteger saved = [ud integerForKey:@"henge.cursor.scale"];
+    int scale;
+    if (saved >= 1 && saved <= 3) {
+        scale = (int)saved;
+    } else {
         struct utsname u;
         uname(&u);
-        defaultScale = strncmp(u.machine, "iPad", 4) ? 3 : 1;
+        scale = strncmp(u.machine, "iPad", 4) ? 3 : 1;
+    }
+    atomic_store_explicit(&g_cached_cursor_scale, scale, memory_order_relaxed);
+    NSNumber *sharp = [ud objectForKey:@"henge.cursor.sharp"];
+    atomic_store_explicit(&g_cached_cursor_sharp, sharp ? sharp.boolValue : 1, memory_order_relaxed);
+#endif
+}
+
+static void ensure_cursor_prefs_observer(void) {
+#if TARGET_OS_IPHONE
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        refresh_cursor_prefs();
+        [[NSNotificationCenter defaultCenter] addObserverForName:NSUserDefaultsDidChangeNotification
+                                                          object:nil
+                                                           queue:nil
+                                                      usingBlock:^(__unused NSNotification *note) {
+            refresh_cursor_prefs();
+        }];
     });
-    return defaultScale;
+#endif
+}
+
+static int cursor_scale(void) {
+#if TARGET_OS_IPHONE
+    ensure_cursor_prefs_observer();
+    return atomic_load_explicit(&g_cached_cursor_scale, memory_order_relaxed);
 #else
     return 1;
+#endif
+}
+
+static BOOL cursor_sharp_cached(void) {
+#if TARGET_OS_IPHONE
+    ensure_cursor_prefs_observer();
+    return atomic_load_explicit(&g_cached_cursor_sharp, memory_order_relaxed) != 0;
+#else
+    return YES;
 #endif
 }
 
@@ -2542,8 +2579,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
             [e setRenderPipelineState:cursor_pipe];
             [e setVertexBytes:r length:sizeof r atIndex:0];
             [e setFragmentTexture:ctex atIndex:0];
-            NSNumber *sharpSetting = [[NSUserDefaults standardUserDefaults] objectForKey:@"henge.cursor.sharp"];
-            [e setFragmentSamplerState:sharpSetting && !sharpSetting.boolValue ? screen_sampler : cursor_sampler atIndex:0];
+            [e setFragmentSamplerState:cursor_sharp_cached() ? cursor_sampler : screen_sampler atIndex:0];
             [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         }
         [e endEncoding];

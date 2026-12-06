@@ -347,8 +347,10 @@ void hv_vm_destroy(void) {
 
 static void *kicker_thread(void *unused) {
     (void)unused;
+    const char *env = getenv("HV_KICK_US");
+    useconds_t kick_us = env && atoi(env) >= 500 ? (useconds_t)atoi(env) : 4000;
     while (!atomic_load(&kicker_stopped)) {
-        usleep(1000);
+        usleep(kick_us);
         hv_machine_kick_all(&m);
     }
     return NULL;
@@ -390,7 +392,7 @@ void hv_vm_cpu_qos(void) {
     /* HV_QOS=ui|init|default (testing): the class the guest's CPUs run at. */
     const char *q = getenv("HV_QOS");
 #if TARGET_OS_IPHONE
-    qos_class_t c = QOS_CLASS_USER_INITIATED;
+    qos_class_t c = QOS_CLASS_USER_INTERACTIVE;
 #else
     qos_class_t c = QOS_CLASS_DEFAULT;
 #endif

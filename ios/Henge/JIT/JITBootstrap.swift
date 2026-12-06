@@ -65,10 +65,12 @@ enum JITBootstrap {
     /// where 1 GB and its records left a 2 GB Mac too little room in Setup, #70). A bigger cache fills and empties less
     /// often (macOS 27 filled 1 GB about once a minute) and costs more memory (its blocks' records come to about 0.75 of
     /// its size). Fixed for the launch: the region is claimed once.
-    static let defaultCodeCacheMB: Int = Entitlements.memoryLimitAtLaunch >= 5_500 << 20 ? 1536
+    static let defaultCodeCacheMB: Int = Entitlements.memoryLimitAtLaunch >= 7_500 << 20 ? 2048
+        : Entitlements.memoryLimitAtLaunch >= 5_500 << 20 ? 1536
         : Entitlements.memoryLimitAtLaunch >= 3_500 << 20 ? 1024 : 512
     static let jitBytes: Int = {
         switch (UserDefaults.standard.object(forKey: codeCacheKey) as? Int) ?? defaultCodeCacheMB {
+        case 2048: return 2048 << 20
         case 1536: return 1536 << 20
         case 512: return 512 << 20
         default: return 1024 << 20

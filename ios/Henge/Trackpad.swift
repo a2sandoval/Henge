@@ -112,21 +112,38 @@ struct Trackpad: UIViewRepresentable {
         }
 
         override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-            var moved = false
-            let ts = Self.ms(event?.timestamp ?? touches.first?.timestamp ?? 0)
-            for t in touches where t.type != .indirectPointer {
+            let direct = touches.filter { $0.type != .indirectPointer }
+            guard !direct.isEmpty else { return }
+            // Drain 240 Hz coalesced touch samples in chronological order so macOS's
+            // Magic Trackpad 2 velocity/inertia estimator gets true sub-frame deltas.
+            var samplesByTs: [(ts: UInt32, id: Int32, x: Int32, y: Int32)] = []
+            samplesByTs.reserveCapacity(direct.count * 2)
+            for t in direct {
                 guard let i = fingers.firstIndex(where: { $0.touch == t }) else { continue }
+                let id = fingers[i].id
                 let now = t.location(in: self), before = t.previousLocation(in: self)
                 travelled += abs(now.x - before.x) + abs(now.y - before.y)
-                let (x, y) = sensor(t)
-                henge_vm_touch(fingers[i].id, 1, x, y, ts)
-                moved = true
+                let coalesced = event?.coalescedTouches(for: t) ?? [t]
+                for sample in coalesced {
+                    let (x, y) = sensor(sample)
+                    samplesByTs.append((Self.ms(sample.timestamp), id, x, y))
+                }
             }
+            guard !samplesByTs.isEmpty else { return }
             /* Moving means pointing or a gesture, not a tap or a press-to-drag. */
             if tapsClick && travelled >= Self.tapDistance && !holding { cancelHold() }
-            /* One frame with every finger that moved, so the guest sees a gesture's
-               fingers move together rather than one at a time. */
-            if moved { henge_vm_touch_frame(ts) }
+            samplesByTs.sort { $0.ts < $1.ts }
+            var idx = 0
+            while idx < samplesByTs.count {
+                let ts = samplesByTs[idx].ts
+                while idx < samplesByTs.count && samplesByTs[idx].ts == ts {
+                    let s = samplesByTs[idx]
+                    henge_vm_touch(s.id, 1, s.x, s.y, ts)
+                    idx += 1
+                }
+                /* One frame per coalesced timestamp so multi-finger gestures move together. */
+                henge_vm_touch_frame(ts)
+            }
         }
 
         override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { lift(touches) }

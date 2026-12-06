@@ -220,7 +220,7 @@ static void display_swap(HvPvgLite *p, uint64_t mapping, const uint32_t *args) {
     if (!d) return;
     memcpy(d + 0xf80, args + 4, 16); /* gamma table offset, length */
     memcpy(d + 0xf90, args + 8, 8);  /* gamma entries, sum */
-    {   /* m4 fork: say what the gamma table is whenever it changes (colour is washed out without it) */
+    if (p->log) { /* gamma table probe: only when HV_PVG_LITE_LOG is enabled */
         static uint32_t last[6];
         if (memcmp(last, args + 4, sizeof last)) {
             memcpy(last, args + 4, sizeof last);
@@ -715,7 +715,8 @@ static void vblank(HvPvgLite *p) {
     static int on = -1;
     static uint64_t period, next;
     if (on < 0) {
-        on = getenv("HV_PVG_VBLANK") && atoi(getenv("HV_PVG_VBLANK"));
+        const char *vb = getenv("HV_PVG_VBLANK");
+        on = vb ? atoi(vb) : 1; /* phase-locked VBlank on by default for smooth scroll/animation pacing */
         const char *hz = getenv("HV_HZ");
         uint64_t r = hz && atoi(hz) > 0 ? (uint64_t)atoi(hz) : 60;
         period = 24000000ull / r; /* host counter ticks (24 MHz) */
@@ -725,7 +726,8 @@ static void vblank(HvPvgLite *p) {
     if (!d || !(__atomic_load_n((uint32_t *)(d + 0x104), __ATOMIC_ACQUIRE) & 8)) return;
     uint64_t now = mach_absolute_time();
     if (now < next) return;
-    next = now + period;
+    /* Phase-lock to period instead of drifting forward from `now`. */
+    next = (!next || now - next > period * 2) ? now + period : next + period;
     __atomic_fetch_or((uint32_t *)(d + 0x100), 8, __ATOMIC_RELEASE);
     p->vblanks++;
     hv_gicv3_pend(p->gic, p->gfx_irq);

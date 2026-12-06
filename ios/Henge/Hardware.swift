@@ -172,15 +172,25 @@ final class HardwareMouse {
     private var buttons = PhysicalMouseButtons(swapsRightAndMiddle: false)
     private var buttonsLogged = 0
     private var restX: Float = 0, restY: Float = 0
+    private var scrollRestX: Float = 0, scrollRestY: Float = 0
     private var speed: Float = 1
+    private var scrollScale: Float = 0.3
     private var reverse = false
     private var scrollsLogged = 0 // the first few, to see what a device's raw values look like
     private var lastScrollFirst: Float = 0, lastScrollSecond: Float = 0
 
+    private func reloadScrollPrefs() {
+        let defaults = UserDefaults.standard
+        let configured = defaults.object(forKey: Self.scrollSpeedKey) == nil
+            ? 0.3 : defaults.double(forKey: Self.scrollSpeedKey)
+        scrollScale = Float(configured.isFinite ? min(max(configured, 0.1), 1.5) : 0.3)
+        reverse = defaults.bool(forKey: Self.reverseKey)
+    }
+
     func start() {
         let defaults = UserDefaults.standard
         speed = defaults.object(forKey: Self.speedKey) == nil ? 1 : Float(defaults.double(forKey: Self.speedKey))
-        reverse = defaults.bool(forKey: Self.reverseKey)
+        reloadScrollPrefs()
         releaseButtons()
         let swapButtons = defaults.bool(forKey: PhysicalMouseButtons.swapKey)
         buttons = PhysicalMouseButtons(swapsRightAndMiddle: swapButtons)
@@ -188,6 +198,11 @@ final class HardwareMouse {
         HengeLog.log("input", "physical mouse: swap right/middle \(swapButtons ? "on" : "off")")
         lastScrollFirst = 0
         lastScrollSecond = 0
+        scrollRestX = 0
+        scrollRestY = 0
+        observers.append(NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.reloadScrollPrefs()
+        })
         GCMouse.mice().forEach(attach)
         observers.append(NotificationCenter.default.addObserver(forName: .GCMouseDidConnect, object: nil, queue: .main) { [weak self] note in
             if let mouse = note.object as? GCMouse { self?.attach(mouse) }
@@ -273,13 +288,14 @@ final class HardwareMouse {
         let mostlyHorizontal = abs(second) > 2 * abs(first)
         let verticalRaw = verticalChanged && !mostlyHorizontal ? -first : 0
         let horizontalRaw = horizontalChanged && !mostlyVertical ? second : 0
-        let defaults = UserDefaults.standard
-        let configured = defaults.object(forKey: Self.scrollSpeedKey) == nil
-            ? 0.3 : defaults.double(forKey: Self.scrollSpeedKey)
-        let scale = Float(configured.isFinite ? min(max(configured, 0.1), 1.5) : 0.3)
-        let way: Int32 = reverse ? -1 : 1
-        let horizontal = way * Self.wheelUnits(horizontalRaw, scale: scale)
-        let vertical = way * Self.wheelUnits(verticalRaw, scale: scale)
+        let scale = scrollScale
+        let way: Float = reverse ? -1 : 1
+        scrollRestX += way * Self.wheelDelta(horizontalRaw, scale: scale)
+        scrollRestY += way * Self.wheelDelta(verticalRaw, scale: scale)
+        let horizontal = Int32(scrollRestX.rounded(.towardZero))
+        let vertical = Int32(scrollRestY.rounded(.towardZero))
+        scrollRestX -= Float(horizontal)
+        scrollRestY -= Float(vertical)
         if scrollsLogged < 24 {
             scrollsLogged += 1
             HengeLog.log("input", "scroll raw: \(first), \(second); units: \(horizontal), \(vertical)")
@@ -287,9 +303,9 @@ final class HardwareMouse {
         if horizontal != 0 || vertical != 0 { henge_vm_mouse_scroll(horizontal, vertical) }
     }
 
-    private static func wheelUnits(_ value: Float, scale: Float) -> Int32 {
-        guard value.isFinite else { return 0 }
-        let units = Int32(min(32, (22 * scale * abs(value).squareRoot()).rounded()))
-        return value < 0 ? -units : units
+    private static func wheelDelta(_ value: Float, scale: Float) -> Float {
+        guard value.isFinite, value != 0 else { return 0 }
+        let mag = min(32.0 as Float, 22 * scale * abs(value).squareRoot())
+        return value < 0 ? -mag : mag
     }
 }
